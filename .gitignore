@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+*.log
+crash.log
+fault.log
+rename_log.json
+tmdb_cache.json
+config.json

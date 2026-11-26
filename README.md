@@ -42,3 +42,8 @@ python -m PyInstaller --noconfirm --onefile --noconsole --name RenamerFull `
 - 规则文件与 options.yaml 路径在设置页配置。
 - TMDB API Key 走 v3 api_key 查询参数；本机直连 TMDB 不通时在设置页开启代理。
 - 命名模板与 Symedia 兼容，默认使用中文标题。
+
+## 外部依赖
+- 规则文件（custom_words.txt）：https://github.com/Hy360032/my-symedia-rule
+- options.yaml 已包含在本仓库，默认使用仓库内相对路径
+- ffprobe 需在 PATH；也可在设置页切换 MediaInfo 引擎
