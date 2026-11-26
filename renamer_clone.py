@@ -74,7 +74,7 @@ class Config:
         "proxy_host": "127.0.0.1:7890",
         "template": "{Title_CN}.{Year}.{Season}{Episode}.{Resolution}.{Source}.{Video_Codec}.{HDR}.{Audio_Codec}{ext}",
         "rules_path": r"D:\DeepseekHarnessSJ\my-symedia-rule\custom_words.txt",
-        "options_path": r"D:\Downloads\options.yaml",
+        "options_path": "options.yaml",
         "default_folder": "",
         "theme": "Auto",
         "suffix": "",
