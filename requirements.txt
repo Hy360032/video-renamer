@@ -1,0 +1,6 @@
+requests
+guessit==3.8.0
+PyYAML
+PySide6
+PySide6-Fluent-Widgets
+pymediainfo
