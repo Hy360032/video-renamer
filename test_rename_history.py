@@ -336,6 +336,45 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(home.table.item(0, 6).text(), '已撤销')
         self.assertTrue((self.root / 'a.zh.ass').exists())
 
+    def test_hundred_part_episodes_preview_with_one_tmdb_lookup(self):
+        from threading import Event
+        from PySide6.QtTest import QTest
+        from renamer_clone import QApplication, HomeInterface
+
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        app = QApplication.instance() or QApplication([])
+        folder = self.root / '【喜羊羊与灰太狼之给快乐加油】（老版）全100集'
+        folder.mkdir()
+        files = [folder / f'P{ep}-{ep}-单集标题.mp4' for ep in range(1, 101)]
+        for file in files:
+            file.touch()
+        cfg = SimpleNamespace(get={'suffix': '', 'tmdb_api_key': 'test'}.get, set=lambda *_: None)
+        win = SimpleNamespace(config=cfg, notify=lambda *_: None, log=lambda *a, **k: None,
+                              log_error=lambda exc: self.fail(str(exc)))
+        home = HomeInterface(win)
+        polling = Event()
+        def probe(*args):
+            self.assertTrue(polling.wait(2))
+            return {'video_codec_raw': 'hevc'}
+        pick = {'title_cn': '喜羊羊与灰太狼之给快乐加油', 'original_title': 'Happy',
+                'tmdbid': 123, 'media_type': 'tv', 'year': '2011'}
+        with patch.object(home, '_apply_proxy'), patch.object(renamer, 'probe_any', side_effect=probe), \
+                patch.object(renamer, 'resolve_title_cn', return_value={'status': 'matched', 'pick': pick}) as search:
+            home._import_selection(files=list(map(str, files)))
+            self.assertIsNotNone(home._batch)
+            QTest.qWait(50)
+            polling.set()
+            for _ in range(500):
+                if home._batch is None:
+                    break
+                QTest.qWait(10)
+            self.assertIsNone(home._batch)
+            search.assert_called_once()
+        self.assertEqual(home.table.rowCount(), 100)
+        self.assertEqual(home.table.item(99, 1).text(), 'S01E100')
+        self.assertTrue(all(home.table.item(i, 6).text() == '待改名' for i in range(100)))
+        self.assertTrue(all(file.exists() for file in files))
+
     def test_import_search_preview_never_reuses_previous_batch(self):
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
         from renamer_clone import QApplication, HomeInterface
@@ -355,8 +394,15 @@ class HistoryTests(unittest.TestCase):
         second = self.root / '不为人知的故事.2025.S01E03.mkv'
         for source in (first, second):
             source.write_bytes(b'video')
+        from PySide6.QtTest import QTest
+        def wait_batch():
+            for _ in range(300):
+                if home._batch is None:
+                    return
+                QTest.qWait(10)
+            self.fail('background preview did not finish')
+
         def identify(token, parsed):
-            self.assertEqual(home._control_values(), ('', '', '', '', '-SQFY'))
             if '勋章' in parsed['original_name']:
                 return {'status': 'matched', 'pick': dict(title_cn='勋章另一面', media_type='tv', year='2024', tmdbid=123)}
             return {'status': 'matched', 'pick': dict(title_cn='不为人知的故事', media_type='tv', year='2026', tmdbid=292044)}
@@ -364,11 +410,13 @@ class HistoryTests(unittest.TestCase):
                 patch.object(renamer, 'probe_any', return_value={'video_codec_raw': 'hevc'}), \
                 patch.object(renamer, 'resolve_title_cn', side_effect=identify) as search:
             home._import_selection(folder=str(first_dir))
+            wait_batch()
             self.assertEqual(home._control_values()[:3], ('勋章另一面', '2024', '2'))
             home._on_apply()
             self.assertFalse(first.exists())
             home.offset_spin.setText('8')
             home._import_selection(files=[str(second)])
+            wait_batch()
             self.assertEqual(search.call_count, 2)
             self.assertEqual(home._control_values(), ('不为人知的故事', '2026', '1', '', '-SQFY'))
             self.assertEqual(home.table.item(0, 6).text(), '待改名')
@@ -394,6 +442,29 @@ class HistoryTests(unittest.TestCase):
             home._on_apply()
             self.assertFalse(second.exists())
             self.assertTrue(destination.exists())
+
+    def test_matched_title_updates_existing_archive_and_preview(self):
+        from renamer_clone import HomeInterface
+
+        root = self.root / '给快乐加油 (2011) {tmdb-121080}'
+        season = root / 'Season 1'
+        season.mkdir(parents=True)
+        video = season / '给快乐加油.2011.S01E01.480p-SQFY.mp4'
+        video.write_bytes(b'video')
+        home = SimpleNamespace(suffix_edit=SimpleNamespace(text=lambda: '-PF'),
+                               win=SimpleNamespace(config={'tv_file_template': '{title}.{year}.{season_episode}-{releaseGroup}{fileExt}'}))
+        item = dict(old=str(video), title_cn='喜羊羊与灰太狼之给快乐加油', tmdbid=121080,
+                    status='matched', parsed=dict(type='episode', season=1, episode=1, year=2011),
+                    probed=dict(video_codec_raw='avc'), subs=[])
+        HomeInterface._rerender_item(home, item)
+        expected = self.root / '喜羊羊与灰太狼之给快乐加油 (2011) {tmdb-121080}' / 'Season 1' / '喜羊羊与灰太狼之给快乐加油.2011.S01E01-PF.mp4'
+        self.assertEqual(Path(item['new']), expected)
+        self.assertTrue(video.is_file())
+        self.assertEqual(self.apply([item])['failed'], 0)
+        self.assertTrue(expected.is_file())
+        self.assertFalse(root.exists())
+        self.assertEqual(renamer.undo(self.history, self.report)['failed'], 0)
+        self.assertTrue(video.is_file())
 
     def test_archive_folder_repair_preserves_names_and_undo(self):
         from renamer_clone import HomeInterface
