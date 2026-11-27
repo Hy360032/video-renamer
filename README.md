@@ -1,4 +1,6 @@
-# video-renamer
+# 片鉴 · 影视重命名助手
+
+Windows 单文件版：[GitHub Releases](https://github.com/Hy360032/video-renamer/releases/latest)
 
 影视视频重命名工具：读取文件名规则 + guessit + ffprobe/MediaInfo + TMDB 中文名，按 Symedia 风格模板批量重命名，并联动同 stem 字幕。
 
@@ -32,7 +34,7 @@ python renamer_clone.py
 ## 打包 exe
 ```powershell
 python -m pip install "pyinstaller>=6.22,<7"
-python build_windows.py D:/Downloads/RenamerFull-lite.exe
+python build_windows.py D:/Downloads/片鉴.exe
 ```
 
 脚本只收集运行所需的依赖和资源，保留图标及 MediaInfo 库，不覆盖现有 EXE。
