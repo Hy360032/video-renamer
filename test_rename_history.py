@@ -1,0 +1,628 @@
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import renamer
+
+
+class HistoryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.history = self.root / 'data' / 'rename_log.json'
+        self.logs = []
+
+    def report(self, level, message):
+        self.logs.append((level, message))
+
+    def plan(self, a, b, subs=False):
+        def row(ext):
+            old, new = self.root / (a + ext), self.root / (b + ext)
+            old.write_bytes(b'payload')
+            return dict(old=str(old), new=str(new))
+        return [dict(row('.mkv'), subs=[row('.zh.ass')] if subs else [])]
+
+    def apply(self, plan):
+        return renamer.apply_plan(plan, self.history, self.report)
+
+    def test_recognition_without_external_files(self):
+        self.assertEqual(renamer.load_recognition(), ([], {}))
+        for name, expected in (('The.Matrix.1999.1080p.BluRay.mkv', ('movie', None, None)),
+                               ('Slow.Horses.S02E09.1080p.mkv', ('episode', 2, 9)),
+                               ('流人 第二季 第九集.mkv', ('episode', 2, 9))):
+            (self.root / name).touch()
+            meta = renamer.parse_one(name, *renamer.load_recognition())
+            self.assertEqual((meta['type'], meta['season'], meta['episode']), expected)
+        with patch.object(renamer, 'probe_any', return_value={'video_codec_raw': 'hevc'}):
+            plan = renamer.plan_renames(self.root)
+        self.assertEqual(len(plan), 3)
+        self.assertFalse(any('error' in row for row in plan), plan)
+
+    def test_external_recognition_is_opt_in(self):
+        rules = self.root / 'extra.txt'
+        rules.write_text('Slow Horses => {[tmdbid=95480;type=tv;s=2;e=9]}', encoding='utf-8')
+        options = self.root / 'extra.yaml'
+        options.write_text('expected_title: [Slow Horses]', encoding='utf-8')
+        name = 'Slow Horses.mkv'
+        self.assertIsNone(renamer.parse_one(name, *renamer.load_recognition())['lock'])
+        loaded = renamer.load_recognition(rules, options)
+        self.assertEqual(loaded[1], {'expected_title': ['Slow Horses']})
+        self.assertEqual(renamer.parse_one(name, *loaded)['lock']['tmdbid'], 95480)
+        with self.assertRaises(FileNotFoundError):
+            renamer.load_recognition(self.root / 'missing.txt')
+
+    def test_old_default_path_migrates_but_custom_path_survives(self):
+        from renamer_clone import Config
+        with patch.object(Config, 'PATH', self.root / 'settings.json'):
+            Config.PATH.write_text(json.dumps({'rules_path': 'custom_words.txt', 'options_path': 'own.yaml'}))
+            cfg = Config()
+            self.assertEqual(cfg.get('rules_path'), '')
+            self.assertEqual(cfg.get('options_path'), 'own.yaml')
+            cfg.set('rules_path', 'custom_words.txt')
+            self.assertEqual(Config().get('rules_path'), 'custom_words.txt')
+
+    def test_multiple_batches_and_undo(self):
+        self.assertEqual(self.apply(self.plan('a', 'b', subs=True))['changed'], 2)
+        self.assertEqual(self.apply(self.plan('c', 'd'))['changed'], 1)
+        history = renamer.read_history(self.history)
+        self.assertEqual([len(b['entries']) for b in history], [2, 1])
+        self.assertNotEqual(history[0]['id'], history[1]['id'])
+        self.assertEqual(history[0]['entries'][1]['kind'], '字幕')
+        self.assertEqual(renamer.undo(self.history, self.report)['changed'], 1)
+        self.assertTrue((self.root / 'c.mkv').is_file())
+        self.assertTrue((self.root / 'b.zh.ass').is_file())
+        self.assertEqual(renamer.undo(self.history, self.report)['changed'], 2)
+        self.assertTrue((self.root / 'a.zh.ass').is_file())
+        self.assertEqual(renamer.undo(self.history, self.report)['changed'], 0)
+        self.assertTrue(all(e['undone'] for b in renamer.read_history(self.history) for e in b['entries']))
+
+    def test_undo_recovers_moved_video_and_closes_partial_batch(self):
+        self.apply(self.plan('prior', 'prior-new'))
+        self.apply(self.plan('a', 'b', subs=True) + self.plan('c', 'd'))
+        moved = self.root / 'nested'
+        moved.mkdir()
+        for name in ('b.mkv', 'b.zh.ass'):
+            (self.root / name).rename(moved / name)
+        (self.root / 'c.mkv').write_bytes(b'occupied')
+        result = renamer.undo(self.history, self.report, folder=self.root)
+        self.assertEqual((result['changed'], result['skipped']), (2, 1))
+        self.assertTrue((self.root / 'a.zh.ass').is_file())
+        self.assertEqual((self.root / 'c.mkv').read_bytes(), b'occupied')
+        latest = renamer.read_history(self.history)[-1]
+        self.assertTrue(latest['undo_closed'])
+        self.assertFalse(latest['entries'][-1].get('undone'))
+        self.assertEqual(renamer.undo(self.history, self.report, folder=self.root)['changed'], 1)
+        self.assertTrue((self.root / 'd.mkv').is_file())
+
+    def test_undo_does_not_guess_between_duplicate_names(self):
+        self.apply(self.plan('a', 'b'))
+        first, second = (self.root / d for d in ('first', 'second'))
+        first.mkdir()
+        second.mkdir()
+        (self.root / 'b.mkv').rename(first / 'b.mkv')
+        (second / 'b.mkv').write_bytes(b'unrelated')
+        self.assertEqual(renamer.undo(self.history, self.report, folder=self.root)['changed'], 0)
+        self.assertFalse(renamer.read_history(self.history)[-1].get('undo_closed'))
+        self.assertTrue(any('多个同名' in msg for _, msg in self.logs))
+
+    def test_collision_preserves_target_and_skips_subtitle(self):
+        plan = self.plan('a', 'b', subs=True)
+        target = self.root / 'b.mkv'
+        target.write_bytes(b'existing')
+        self.assertEqual(self.apply(plan)['skipped'], 2)
+        self.assertEqual(target.read_bytes(), b'existing')
+        self.assertTrue((self.root / 'a.zh.ass').is_file())
+        self.assertFalse(self.history.exists())
+        self.assertTrue(any('目标文件已存在' in msg for _, msg in self.logs))
+
+    def test_legacy_batch_is_retained(self):
+        self.history.parent.mkdir()
+        self.history.write_text(json.dumps({'created': '2026-01-01', 'entries': [{'old': 'old.mkv', 'new': 'new.mkv'}]}))
+        self.apply(self.plan('a', 'b'))
+        self.assertEqual(renamer.read_history(self.history)[0]['id'], 'legacy')
+        self.assertEqual(len(renamer.read_history(self.history)), 2)
+
+    def test_failed_history_save_restores_files(self):
+        plan = self.plan('a', 'b', subs=True)
+        with patch.object(renamer, '_save_history', side_effect=PermissionError('write denied')):
+            with self.assertRaises(PermissionError):
+                self.apply(plan)
+        self.assertTrue((self.root / 'a.mkv').is_file())
+        self.assertTrue((self.root / 'a.zh.ass').is_file())
+        self.assertFalse((self.root / 'b.mkv').exists())
+
+    def test_corrupt_history_blocks_before_renaming(self):
+        self.history.parent.mkdir()
+        self.history.write_text('broken')
+        with self.assertRaises(ValueError):
+            self.apply(self.plan('a', 'b'))
+        self.assertTrue((self.root / 'a.mkv').is_file())
+        self.assertEqual(self.history.read_text(), 'broken')
+
+    def test_gui_archive_folder_round_trip(self):
+        from renamer_clone import HomeInterface
+
+        plan = self.plan('source03', 'unused03', subs=True) + self.plan('source04', 'unused04')
+        home = SimpleNamespace(suffix_edit=SimpleNamespace(text=lambda: ''),
+                               win=SimpleNamespace(config={'template': '{Title_CN}.{Year}.{Season}{Episode}{ext}'}))
+        title = '不为人知的故事'
+        folder = self.root / f'{title} (2026) {{tmdb-292044}}' / 'Season 01'
+        for episode, item in enumerate(plan, 3):
+            item.update(title_cn=title, tmdbid=292044,
+                        parsed={'year': 2026, 'season': 1, 'episode': episode},
+                        probed={'video_codec_raw': 'hevc'})
+            HomeInterface._rerender_item(home, item)
+            self.assertEqual(Path(item['new']), folder / f'{title}.2026.S01E{episode:02d}.mkv')
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.apply(plan)['changed'], 3)
+        self.assertEqual(len(list(folder.iterdir())), 3)
+        self.assertEqual(renamer.media_folder(plan[0]['new'], title, 2026, 292044), folder)
+        self.assertEqual(renamer.undo(self.history, self.report)['changed'], 3)
+        self.assertTrue((self.root / 'source03.zh.ass').is_file())
+        self.assertTrue((self.root / 'source04.mkv').is_file())
+        self.assertFalse(folder.exists())
+        self.assertFalse(folder.parent.exists())
+
+    def test_undo_archive_cleanup_only_removes_new_empty_directories(self):
+        for case in ('empty', 'preexisting', 'nonempty', 'legacy', 'replaced'):
+            with self.subTest(case=case):
+                root = self.root / case
+                root.mkdir()
+                history = root / 'history.json'
+                video = root / 'episode.mkv'
+                video.write_bytes(b'episode')
+                series = root / 'Series'
+                season = series / 'Season 1'
+                if case == 'preexisting':
+                    series.mkdir()
+                destination = season / video.name
+                plan = [{'old': str(video), 'new': str(destination), 'subs': [], 'wrap_folder': True}]
+                self.assertEqual(renamer.apply_plan(plan, history, self.report)['changed'], 1)
+                if case == 'nonempty':
+                    (season / 'unrelated.txt').write_bytes(b'keep')
+                if case == 'legacy':
+                    batches = renamer.read_history(history)
+                    batches[0].pop('created_dirs')
+                    renamer._save_history(history, batches)
+                if case == 'replaced':
+                    previous = root / 'previous-season'
+                    season.rename(previous)
+                    season.mkdir()
+                    (previous / video.name).rename(destination)
+                result = renamer.undo(history, self.report)
+                self.assertEqual((result['changed'], result['failed']), (1, 0))
+                self.assertEqual(video.read_bytes(), b'episode')
+                self.assertEqual(series.exists(), case != 'empty')
+                self.assertEqual(season.exists(), case in ('nonempty', 'legacy', 'replaced'))
+                if case == 'nonempty':
+                    self.assertEqual((season / 'unrelated.txt').read_bytes(), b'keep')
+
+    def test_archive_custom_templates_and_movie_without_season(self):
+        from renamer_clone import HomeInterface
+
+        home = SimpleNamespace(suffix_edit=SimpleNamespace(text=lambda: ''),
+                               win=SimpleNamespace(config={'folder_template': '{title_en} - {year}',
+                                                           'season_template': '第{season}季'}))
+        for kind, season, expected in (('movie', 1, ('Example - 2026',)),
+                                       ('tv', 2, ('Example - 2026', '第2季')),
+                                       ('tv', 0, ('Example - 2026', '第0季')),
+                                       ('tv', None, ('Example - 2026',))):
+            item = self.plan('source', 'unused')[0]
+            item.update(title_cn='示例', title_en='Example', tmdbid=292044,
+                        parsed={'year': 2026, 'season': season, 'matched_type': kind},
+                        probed={'video_codec_raw': 'hevc'})
+            HomeInterface._rerender_item(home, item)
+            self.assertEqual(Path(item['new']).parent, self.root.joinpath(*expected))
+        with self.assertRaises(ValueError):
+            renamer.media_folder(self.root / 'source.mkv', 'Example', template='{unknown}')
+
+    def test_gui_release_group_replaces_original_and_survives_rerender(self):
+        from renamer_clone import HomeInterface
+
+        item = self.plan('episode-OLD', 'unused', subs=True)[0]
+        item.update(title_cn='不为人知的故事',
+                    parsed=dict(year=2026, season=1, episode=3, release_group='OLD'),
+                    probed=dict(resolution='2160p', video_codec_raw='hevc', audio_codec_raw='aac'))
+        field = SimpleNamespace(text=lambda: '-SQFY')
+        empty = SimpleNamespace(text=lambda: '')
+        home = SimpleNamespace(suffix_edit=field, name_edit=empty, year_edit=empty,
+                               season_spin=empty, offset_spin=empty, plan=[item],
+                               win=SimpleNamespace(config={}))
+        home._rerender_item = lambda item: HomeInterface._rerender_item(home, item)
+        HomeInterface._apply_overrides(home)
+        name = Path(item['new']).name
+        self.assertTrue(name.startswith('不为人知的故事.2026.S01E03.2160p.'))
+        self.assertTrue(name.endswith('-SQFY.mkv'))
+        self.assertNotIn('OLD', name)
+        self.assertEqual(Path(item['subs'][0]['new']).name, Path(name).stem + '.zh.ass')
+        HomeInterface._apply_tmdb_pick(home, item, dict(title_cn='新片名', media_type='tv'))
+        self.assertTrue(Path(item['new']).name.endswith('-SQFY.mkv'))
+        field.text = lambda: 'SQFY'
+        home._rerender_item(item)
+        self.assertTrue(Path(item['new']).name.endswith('-SQFY.mkv'))
+        field.text = lambda: ''
+        home._rerender_item(item)
+        self.assertTrue(Path(item['new']).name.endswith('-OLD.mkv'))
+
+    def test_shared_tags_render_in_file_and_folder(self):
+        fields = dict(title_cn='盗梦空间', title_en='Inception', year=2010, tmdbid=272,
+                      videoFormat='2160p', releaseGroup='SQFY')
+        template = '{Title_CN}{year_tag}{tmdb_tag}.{Resolution}-{Group}'
+        expected = '盗梦空间 (2010) {tmdb-272}.2160p-SQFY'
+        self.assertEqual(renamer.render_filename(template, fields, '.mkv'), expected + '.mkv')
+        self.assertEqual(renamer.media_folder(self.root / 'original.mkv', '盗梦空间', 2010, 272,
+                                              template=template, fields=fields).name, expected)
+
+    def test_custom_template_and_release_group(self):
+        fields = {'title': '片名:特别篇', 'en_title': 'English', 'season': 'S01',
+                  'episode': 'E03', 'releaseGroup': 'OLD', 'fps': '24fps'}
+        render = renamer.render_filename
+        self.assertEqual(render('{zh_title}.{Season}{Episode}.{fps}-{Group}{ext}', fields, '.mkv', 'SQFY'),
+                         '片名_特别篇.S01E03.24fps-SQFY.mkv')
+        self.assertEqual(render('{Title_EN}', fields, '.mkv', 'SQFY'), 'English-SQFY.mkv')
+        self.assertEqual(render('{Title_EN}-{Group}{ext}', {'en_title': 'CON'}, '.mkv'), '_CON.mkv')
+        with self.assertRaises(ValueError):
+            render('{Typo}', fields, '.mkv')
+
+    def test_duplicate_target_blocks_both_rows(self):
+        plan = self.plan('a', 'same', subs=True) + self.plan('b', 'same', subs=True)
+        self.assertEqual(set(renamer.batch_conflicts(plan)), {0, 1})
+        self.assertEqual(self.apply(plan)['skipped'], 4)
+        self.assertTrue((self.root / 'a.mkv').exists())
+        self.assertTrue((self.root / 'b.zh.ass').exists())
+        self.assertFalse((self.root / 'same.mkv').exists())
+
+    def test_gui_double_click_only_previews_row(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from renamer_clone import QApplication, HomeInterface, MessageBoxBase, PlainTextEdit, StrongBodyLabel
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        seen = []
+        win = SimpleNamespace(config={'suffix': ''}, notify=lambda *args: self.fail('unexpected toast'))
+        home = HomeInterface(win)
+        home.resize(900, 650)
+        home.show()
+        home.plan = self.plan('old', 'new', subs=True)
+        home.plan[0].update(parsed=dict(season=1, episode=3, source='web-dl'),
+                            probed=dict(video_codec_raw='hevc', audio_codec_raw='aac', audio_channels='2.0'))
+        home._fill_table(home.plan)
+
+        def inspect_dialog(dialog):
+            seen.append((dialog.findChild(StrongBodyLabel).text(), dialog.yesButton.text(),
+                         [(f.toPlainText(), f.isReadOnly()) for f in dialog.findChildren(PlainTextEdit)]))
+            return 0
+
+        with patch.object(MessageBoxBase, 'exec', inspect_dialog), patch.object(home, '_edit_video') as edit:
+            for column in range(7):
+                home.table.cellDoubleClicked.emit(0, column)
+            edit.assert_not_called()
+        expected = [('原文件名', 'old.mkv'), ('集数', 'S01E03'), ('来源', 'WEB-DL'),
+                    ('视频编码', 'HEVC'), ('音频', 'AAC 2.0'), ('新文件名', 'new.mkv'), ('改名进度', '待改名')]
+        self.assertEqual(seen, [(title, '关闭', [(text, True)]) for title, text in expected])
+        home.close()
+        self.assertTrue((self.root / 'old.mkv').exists())
+        self.assertTrue((self.root / 'old.zh.ass').exists())
+        self.assertFalse((self.root / 'new.mkv').exists())
+
+    def test_gui_rename_progress_tracks_actual_outcomes(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from renamer_clone import QApplication, HomeInterface
+
+        app = QApplication.instance() or QApplication([])
+        def noop(*args, **kwargs):
+            pass
+        page = SimpleNamespace(refresh=noop)
+        win = SimpleNamespace(config={'suffix': '', 'log_path': str(self.history)},
+                              notify=noop, log=noop, log_error=lambda exc: self.fail(str(exc)), history=page, log_page=page)
+        home = HomeInterface(win)
+        home.plan = self.plan('a', 'b', subs=True) + self.plan('c', 'd')
+        for item in home.plan:
+            item.update(probed={'video_codec_raw': 'hevc'})
+        (self.root / 'd.mkv').touch()
+        home._preview_source = home._source_key()
+        home._preview_controls = home._control_values()
+        home._fill_table(home.plan)
+        self.assertEqual([home.table.item(i, 6).text() for i in range(2)], ['待改名', '命名冲突'])
+        home._on_apply()
+        self.assertEqual([home.table.item(i, 6).text() for i in range(2)], ['已改名', '已跳过'])
+        home.folder_edit.setText(str(self.root))
+        home._on_undo()
+        self.assertEqual(home.table.item(0, 6).text(), '已撤销')
+        self.assertTrue((self.root / 'a.zh.ass').exists())
+
+    def test_import_search_preview_never_reuses_previous_batch(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from renamer_clone import QApplication, HomeInterface
+
+        app = QApplication.instance() or QApplication([])
+        def noop(*args, **kwargs):
+            pass
+        cfg = SimpleNamespace(get={'suffix': '-SQFY', 'tmdb_api_key': 'test',
+                                   'log_path': str(self.history)}.get, set=noop)
+        page = SimpleNamespace(refresh=noop)
+        win = SimpleNamespace(config=cfg, notify=noop, log=noop,
+                              log_error=lambda exc: self.fail(str(exc)), history=page, log_page=page)
+        home = HomeInterface(win)
+        first_dir = self.root / 'first'
+        first_dir.mkdir()
+        first = first_dir / '勋章另一面.2024.S02E01.mkv'
+        second = self.root / '不为人知的故事.2025.S01E03.mkv'
+        for source in (first, second):
+            source.write_bytes(b'video')
+        def identify(token, parsed):
+            self.assertEqual(home._control_values(), ('', '', '', '', '-SQFY'))
+            if '勋章' in parsed['original_name']:
+                return {'status': 'matched', 'pick': dict(title_cn='勋章另一面', media_type='tv', year='2024', tmdbid=123)}
+            return {'status': 'matched', 'pick': dict(title_cn='不为人知的故事', media_type='tv', year='2026', tmdbid=292044)}
+        with patch.object(home, '_apply_proxy'), patch.object(home, '_apply_source_inference'), \
+                patch.object(renamer, 'probe_any', return_value={'video_codec_raw': 'hevc'}), \
+                patch.object(renamer, 'resolve_title_cn', side_effect=identify) as search:
+            home._import_selection(folder=str(first_dir))
+            self.assertEqual(home._control_values()[:3], ('勋章另一面', '2024', '2'))
+            home._on_apply()
+            self.assertFalse(first.exists())
+            home.offset_spin.setText('8')
+            home._import_selection(files=[str(second)])
+            self.assertEqual(search.call_count, 2)
+            self.assertEqual(home._control_values(), ('不为人知的故事', '2026', '1', '', '-SQFY'))
+            self.assertEqual(home.table.item(0, 6).text(), '待改名')
+            destination = Path(home.plan[0]['new'])
+            self.assertIn('不为人知的故事 (2026) {tmdb-292044}', destination.parts)
+            self.assertIn('.2026.S01E03.', destination.name)
+            self.assertTrue(second.exists())
+            with patch('renamer_clone.TMDBManualSearchDialog') as dialog:
+                dialog.return_value.get_selected.return_value = dict(title_cn='正确剧名', media_type='tv', year='2027', tmdbid=777)
+                home._on_search_tmdb()
+                dialog.return_value._on_search.assert_called_once_with()
+                self.assertEqual(home.table.item(0, 5).text(), Path(home.plan[0]["new"]).name)
+            self.assertEqual(home._control_values()[:3], ('正确剧名', '2027', '1'))
+            home.offset_spin.setText('1')
+            home._on_apply()
+            self.assertTrue(second.exists())
+            home.preview_btn.click()
+            home.preview_btn.click()
+            self.assertEqual(search.call_count, 2)
+            self.assertEqual(home.table.item(0, 1).text(), 'S01E04')
+            destination = Path(home.plan[0]['new'])
+            self.assertIn('正确剧名 (2027) {tmdb-777}', destination.parts)
+            home._on_apply()
+            self.assertFalse(second.exists())
+            self.assertTrue(destination.exists())
+
+    def test_archive_folder_repair_preserves_names_and_undo(self):
+        from renamer_clone import HomeInterface
+
+        root = self.root / '(2026) {tmdb-341510}'
+        (root / 'Season 1').mkdir(parents=True)
+        first = root / 'Season 1' / '勋章另一面.2026.S01E01.25fps-QHstudIo.mp4'
+        second = root / '勋章另一面.2026.S01E02.25fps.mp4'
+        subtitle = second.with_suffix('.chs.ass')
+        for file in (first, second, subtitle):
+            file.write_bytes(b'test')
+        home = SimpleNamespace(suffix_edit=SimpleNamespace(text=lambda: '-SQFY'), win=SimpleNamespace(config={}))
+        target = self.root / '勋章另一面 (2026) {tmdb-341510}'
+        plan = []
+        for ep, video in enumerate((first, second), 1):
+            parsed = dict(type='episode', season=1, episode=ep, year=2026,
+                          release_group='QHstudIo' if ep == 1 else '')
+            renamer.use_archive_id(video, parsed)
+            item = dict(old=str(video), title_cn='勋章另一面', parsed=parsed,
+                        probed={'video_codec_raw': 'hevc'}, subs=[{'old': str(p)} for p in renamer.find_subtitles(video)])
+            HomeInterface._rerender_item(home, item)
+            expected = target / 'Season 1' / f'勋章另一面.2026.S01E{ep:02d}.25fps-SQFY.mp4'
+            self.assertEqual(Path(item['new']), expected)
+            if ep == 2:
+                self.assertEqual(Path(item['subs'][0]['new']), expected.with_suffix('.chs.ass'))
+            with patch.object(home.suffix_edit, 'text', return_value=''):
+                HomeInterface._rerender_item(home, item)
+                self.assertEqual(Path(item['new']), target / 'Season 1' / video.name)
+            HomeInterface._rerender_item(home, item)
+            plan.append(item)
+        self.assertTrue(root.exists())
+        self.assertFalse(target.exists())
+        self.assertEqual(self.apply(plan[:1])['changed'], 0)
+        self.assertTrue(first.is_file())
+        self.assertTrue(second.is_file())
+        self.assertEqual(self.apply(plan)['failed'], 0)
+        self.assertFalse(root.exists())
+        self.assertEqual(len(list((target / 'Season 1').iterdir())), 3)
+        # The GUI still shows the original directory, which was renamed and no longer exists.
+        counts = []
+        undo_home = SimpleNamespace(folder_edit=SimpleNamespace(text=lambda: str(root)),
+                                    selected_files=[], win=SimpleNamespace(config={'log_path': str(self.history)}),
+                                    _run_file_action=lambda _, callback, path, **kw: counts.append(callback(path, self.report, **kw)))
+        with patch('renamer_clone.QFileDialog.getExistingDirectory', side_effect=AssertionError('unexpected folder picker')):
+            HomeInterface._on_undo(undo_home)
+        self.assertEqual(len(counts), 1)
+        self.assertEqual((counts[0]['failed'], counts[0]['skipped'], counts[0]['changed']), (0, 0, 4))
+        self.assertFalse(target.exists())
+        self.assertTrue(all(p.is_file() for p in (first, second, subtitle)))
+
+    def test_history_classification_and_legacy_rows(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from renamer_clone import QApplication, HistoryInterface
+
+        app = QApplication.instance() or QApplication([])
+        plan = self.plan('a', 'b', subs=True) + self.plan('c', 'd')
+        plan[0]['parsed'] = {'matched_type': 'tv'}
+        plan[1]['parsed'] = {'type': 'movie'}
+        self.history.parent.mkdir()
+        self.history.write_text(json.dumps({'entries': [
+            {'old': 'legacy.S02E01.mkv', 'new': 'legacy2.mkv'},
+            {'old': 'ambiguous.mkv', 'new': 'ambiguous2.mkv'},
+        ]}))
+        self.assertEqual(self.apply(plan)['changed'], 3)
+        batches = renamer.read_history(self.history)
+        self.assertEqual([entry['media_type'] for entry in batches[-1]['entries']], ['tv', 'tv', 'movie'])
+        history = HistoryInterface(SimpleNamespace(config={'log_path': str(self.history)}))
+        self.assertEqual(history.table.rowCount(), 2)
+        self.assertEqual(history.table.item(0, 2).text(), '混合')
+        self.assertEqual(history.table.item(0, 3).text(), '3')
+        self.assertEqual(history.table.item(1, 2).text(), '混合')
+
+    def test_explicit_probe_paths(self):
+        ff = self.root / 'ffprobe custom.exe'
+        mi = self.root / 'MediaInfo CLI.exe'
+        ff.touch()
+        mi.touch()
+        with patch.object(renamer.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='{}')) as run:
+            self.assertEqual(renamer._run_ffprobe('sample.mkv', ff), {})
+            self.assertEqual(run.call_args.args[0][0], str(ff.resolve()))
+        payload = {'media': {'track': [{'@type': 'Video', 'Width': '1920', 'Height': '1080',
+                                       'Format': 'HEVC', 'BitDepth': '10', 'FrameRate': '24.000'}]}}
+        result = SimpleNamespace(stdout=json.dumps(payload), check_returncode=lambda: None)
+        with patch.object(renamer.subprocess, 'run', return_value=result) as run:
+            self.assertEqual(renamer.probe_any('sample.mkv', 'mediainfo', mi)['resolution'], '1080p')
+            self.assertEqual(run.call_args.args[0][:2], [str(mi.resolve()), '--Output=JSON'])
+            result.stdout = ''
+            with self.assertRaisesRegex(RuntimeError, 'CLI'):
+                renamer.probe_any('sample.mkv', 'mediainfo', mi, ff)
+        with patch('pymediainfo.MediaInfo.parse', return_value=SimpleNamespace(tracks=[])) as parse:
+            dll = str(self.root / 'MediaInfo.dll')
+            with self.assertRaisesRegex(RuntimeError, 'no video'):
+                renamer.probe_any('sample.mkv', 'mediainfo', dll)
+            parse.assert_called_once_with('sample.mkv', library_file=dll)
+
+    def test_settings_validation_and_controls(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from renamer_clone import QApplication, Config, SettingsInterface
+
+        app = QApplication.instance() or QApplication([])
+        with patch.object(Config, 'PATH', self.root / 'settings.json'):
+            cfg = Config()
+            notifications = []
+            win = SimpleNamespace(config=cfg, notify=lambda *args: notifications.append(args), _apply_theme=lambda: None)
+            cfg.data.update(rules_path='my-rules.txt', options_path='my-options.yaml')
+            settings = SettingsInterface(win)
+            self.assertTrue(settings.advanced_panel.isHidden())
+            settings.advanced_toggle.click()
+            self.assertFalse(settings.advanced_panel.isHidden())
+            self.assertEqual(settings.rules_edit.text(), 'my-rules.txt')
+            self.assertEqual(settings.options_edit.text(), 'my-options.yaml')
+            settings.advanced_toggle.click()
+            self.assertTrue(settings.advanced_panel.isHidden())
+            self.assertFalse(settings.proxy_host.isEnabled())
+            settings.proxy_switch.setChecked(True)
+            self.assertTrue(settings.proxy_host.isEnabled())
+            self.assertFalse(settings.cache_hours.isEnabled())
+            settings.cache_switch.setChecked(True)
+            self.assertTrue(settings.cache_hours.isEnabled())
+            self.assertTrue(settings.ffprobe_browse.isEnabled())
+            self.assertFalse(settings.mediainfo_browse.isEnabled())
+            ff = self.root / 'ffprobe.exe'
+            mi = self.root / 'MediaInfo.exe'
+            ff.touch()
+            mi.touch()
+            with patch('renamer_clone.QFileDialog.getOpenFileName', return_value=(str(ff), '')):
+                settings.ffprobe_browse.click()
+            settings.engine_combo.setCurrentText('mediainfo')
+            self.assertTrue(settings.mediainfo_path.isEnabled())
+            self.assertFalse(settings.ffprobe_browse.isEnabled())
+            with patch('renamer_clone.QFileDialog.getOpenFileName', return_value=(str(mi), '')):
+                settings.mediainfo_browse.click()
+            settings.cache_hours.setText('bad')
+            settings.save_btn.click()
+            self.assertEqual(notifications[-1][0], 'error')
+            self.assertFalse(cfg.PATH.exists())
+            settings.cache_hours.setText('48')
+            movie_file, movie_folder, file_tags, folder_tags = settings.naming_editors['movie']
+            tv_file, tv_folder, *_ = settings.naming_editors['tv']
+            self.assertEqual(movie_file.text(), cfg.get('template'))
+            self.assertEqual(tv_file.text(), cfg.get('template'))
+            self.assertEqual(folder_tags.findData('ext'), -1)
+            self.assertGreater(file_tags.findData('production_country'), 0)
+            self.assertEqual(file_tags.findData('season_episode'), -1)
+            movie_file.setText('{Title_CN}{ext}')
+            movie_file.setCursorPosition(len('{Title_CN}'))
+            file_tags.setCurrentIndex(file_tags.findData('Year'))
+            self.assertEqual(movie_file.text(), '{Title_CN}{Year}{ext}')
+            settings._apply_115_preset('tv')
+            self.assertEqual(movie_file.text(), '{Title_CN}{Year}{ext}')
+            self.assertEqual(tv_file.text(), renamer.SYMEDIA_115['tv'])
+            self.assertIn('Season 1', settings.naming_previews['tv'].text())
+            self.assertNotIn('Season', settings.naming_previews['movie'].text())
+            self.assertIn('盗梦空间2010.mkv', settings.naming_previews['movie'].text())
+            movie_folder.setText('{title} 电影')
+            settings.naming_reset_buttons['movie'].click()
+            self.assertEqual(movie_file.text(), renamer.FILE_TPL)
+            self.assertEqual(movie_folder.text(), renamer.DEFAULT_FOLDER_TEMPLATE)
+            self.assertEqual(tv_file.text(), renamer.SYMEDIA_115['tv'])
+            self.assertEqual(settings.season_template_edit.text(), 'Season {season}')
+            movie_file.setText('{Title_CN}{Year}{ext}')
+            tv_folder.setText('剧集 {title}')
+            settings.naming_reset_buttons['tv'].click()
+            self.assertEqual(tv_file.text(), renamer.FILE_TPL)
+            self.assertEqual(tv_folder.text(), renamer.DEFAULT_FOLDER_TEMPLATE)
+            self.assertEqual(settings.season_template_edit.text(), renamer.DEFAULT_SEASON_TEMPLATE)
+            self.assertIn('Season 01', settings.naming_previews['tv'].text())
+            self.assertEqual(movie_file.text(), '{Title_CN}{Year}{ext}')
+            self.assertFalse(cfg.PATH.exists())
+            settings._apply_115_preset('tv')
+            settings.save_btn.click()
+            self.assertEqual(notifications[-1][0], 'success')
+            self.assertEqual(Config().get('tmdb_cache_hours'), 48)
+            self.assertEqual(Config().get('movie_file_template'), '{Title_CN}{Year}{ext}')
+            self.assertEqual(Config().get('tv_file_template'), renamer.SYMEDIA_115['tv'])
+            self.assertEqual(Config().get('ffprobe_path'), str(ff))
+            self.assertEqual(Config().get('mediainfo_path'), str(mi))
+            self.assertEqual(Config().get('rules_path'), 'my-rules.txt')
+            self.assertEqual(Config().get('options_path'), 'my-options.yaml')
+
+    def test_gui_history_and_log_filters(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from renamer_clone import QApplication, HistoryInterface, LogInterface, MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        app_log = self.root / 'app.log'
+        win = SimpleNamespace(config={'log_path': str(self.history), 'app_log_path': str(app_log)})
+        self.apply(self.plan('a', 'b', subs=True))
+        self.apply(self.plan('c', 'd'))
+        history = HistoryInterface(win)
+        from renamer_clone import MessageBoxBase, PlainTextEdit, QMessageBox
+        self.assertEqual(history.table.rowCount(), 2)
+        self.assertEqual(history.table.item(0, 3).text(), '1')
+        self.assertEqual(history.table.item(1, 3).text(), '2')
+        renamer.undo(self.history, self.report)
+        history.refresh()
+        with patch.object(MessageBoxBase, 'exec', lambda dialog: self.assertEqual(
+                dialog.findChild(PlainTextEdit).toPlainText(), '原文件名：c.mkv\n新文件名：d.mkv\n状态：已撤销')):
+            history.table.cellDoubleClicked.emit(0, 1)
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.Yes):
+            history.clear_btn.click()
+        self.assertEqual(history.table.rowCount(), 0)
+        self.assertEqual(len(renamer.read_history(self.history)), 2)
+        self.assertEqual(renamer.undo(self.history, self.report)['changed'], 2)
+        MainWindow.log(win, 'failed?api_key=example&x=1\n  traceback detail', 'ERROR', refresh=False)
+        MainWindow.log(win, 'unrelated', 'INFO', refresh=False)
+        logs = LogInterface(win)
+        logs.level_combo.setCurrentText('ERROR')
+        self.assertIn('traceback detail', logs.text.toPlainText())
+        self.assertNotIn('unrelated', logs.text.toPlainText())
+        self.assertNotIn('example', app_log.read_text(encoding='utf-8'))
+        logs.search_edit.setText('TRACEBACK')
+        self.assertIn('traceback detail', logs.text.toPlainText())
+        self.assertEqual(logs.summary.text(), '显示 1 / 2 条')
+        logs.search_edit.setText('unrelated')
+        self.assertEqual(logs.text.toPlainText(), '')
+        logs.level_combo.setCurrentText('全部')
+        self.assertIn('unrelated', logs.text.toPlainText())
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.No):
+            logs._on_clear()
+        self.assertTrue(app_log.read_text(encoding='utf-8'))
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.Yes):
+            logs._on_clear()
+        self.assertEqual(logs.summary.text(), '显示 0 / 0 条')
+        history.refresh()
+        self.assertEqual(history.table.rowCount(), 0)
+        self.assertEqual(len(renamer.read_history(self.history)), 2)
+
+
+if __name__ == '__main__':
+    unittest.main()
