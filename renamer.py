@@ -5,12 +5,17 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
+import tempfile
+from uuid import uuid4
 from collections import defaultdict
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
+from string import Formatter
 
 import requests
 import yaml
@@ -26,12 +31,15 @@ CACHE_ENABLED = False
 CACHE_HOURS = 72
 
 
-def _run_ffprobe(path):
-    exe = shutil.which("ffprobe")
+def _run_ffprobe(path, ffprobe_path=None):
+    exe = str(Path(ffprobe_path).resolve()) if ffprobe_path else shutil.which("ffprobe")
     if not exe:
         raise RuntimeError("ffprobe not in PATH")
+    if ffprobe_path and not Path(exe).is_file():
+        raise RuntimeError(f"找不到指定的 ffprobe：{exe}")
     p = subprocess.run([exe, "-v", "error", "-show_streams", "-show_format", "-of", "json", path],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if p.returncode != 0:
         raise RuntimeError(p.stderr.strip()[:300])
     return json.loads(p.stdout)
@@ -55,8 +63,8 @@ def _has_side_data(streams, *needles):
     return False
 
 
-def probe(path):
-    data = _run_ffprobe(path)
+def probe(path, ffprobe_path=None):
+    data = _run_ffprobe(path, ffprobe_path)
     video = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), None)
     audio = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
     fmt = data.get("format", {})
@@ -86,7 +94,7 @@ def probe(path):
         "height": int(video.get("height", 0) or 0),
         "hdr": hdr,
         "video_codec_raw": (video.get("codec_name") or "").lower(),
-        "frame_rate": round(_frac_to_float(video.get("avg_frame_rate")), 3) if video.get("avg_frame_rate") else None,
+        "frame_rate": round(fps, 3) if (fps := _frac_to_float(video.get("avg_frame_rate"))) is not None else None,
         "audio_codec_raw": a_codec,
         "audio_profile": (audio or {}).get("profile") or "",
         "audio_channels": {8: "7.1", 7: "6.1", 6: "5.1", 5: "5.0", 4: "4.0", 3: "2.1", 2: "2.0", 1: "1.0"}.get(channels, ""),
@@ -131,6 +139,19 @@ def load_rules(path):
                 left, right = s.split(" => ", 1)
                 rules.append((left, right))
     return rules
+
+
+def load_recognition(rules_path=None, options_path=None):
+    rules = load_rules(rules_path) if rules_path else []
+    cfg = {}
+    if options_path:
+        with open(options_path, encoding="utf-8-sig") as f:
+            cfg = yaml.safe_load(f)
+        if cfg is None:
+            cfg = {}
+        if not isinstance(cfg, dict):
+            raise ValueError(f"GuessIt 配置须为 YAML 映射：{options_path}")
+    return rules, cfg
 
 
 def _expand(repl, m):
@@ -217,7 +238,7 @@ def parse_one(filename, rules, cfg):
         zh_s, zh_e = chinese_fallback(working)
         season = g.get("season") if g.get("season") is not None else zh_s
         episode = g.get("episode") if g.get("episode") is not None else zh_e
-        ptype = g.get("type") or ("tv" if episode is not None else "movie")
+        ptype = "episode" if episode is not None or season is not None else (g.get("type") or "movie")
     return {
         "title": g.get("title") or "",
         "type": ptype,
@@ -226,9 +247,15 @@ def parse_one(filename, rules, cfg):
         "year": g.get("year"),
         "source": g.get("source") or "",
         "release_group": g.get("release_group") or "",
+        "edition": g.get("edition") or "",
+        "release_type": "REMUX" if g.get("other") == "Remux" or "Remux" in (g.get("other") or []) else "",
         "lock": lock,
         "original_name": original_name,
     }
+
+
+def fmt_episode_part(prefix, value):
+    return f"{prefix}{int(value):02d}" if value is not None else ""
 
 
 def fmt_season_episode(season, episode):
@@ -311,6 +338,11 @@ def build_fields(parsed, probed, title_cn, tmdbid=None, file_ext=".mkv", origina
         "videoFormat": probed.get("resolution", ""),
         "resourceType": fmt_resource_type(parsed.get("source")),
         "effect": fmt_effect(probed.get("hdr")),
+        "production_country": parsed.get("production_country") or "",
+        "release_type": parsed.get("release_type") or ("REMUX" if str(parsed.get("source")).lower() == "remux" else ""),
+        "edition": " ".join(map(str, parsed['edition'])) if isinstance(parsed.get('edition'), list) else parsed.get('edition') or "",
+        "dolby_vision": "DV" if "DV" in (probed.get("hdr") or "").upper().split(".") else "",
+        "dynamic_range": {"DV.HDR": "HDR", "DV": ""}.get(probed.get("hdr"), probed.get("hdr") or ""),
         "videoCodec": fmt_video_codec(probed.get("video_codec_raw"), original_name),
         "bit_depth": fmt_bit_depth(probed.get("pix_fmt"), probed.get("bits_per_raw_sample")),
         "fps": fmt_fps(probed.get("frame_rate")),
@@ -326,6 +358,222 @@ def render(tpl, fields):
     out = re.sub(r"\.{2,}", ".", out)
     out = re.sub(r" {2,}", " ", out)
     return out.strip(" .-")
+
+
+TEMPLATE_ALIASES = {
+    'Title_CN': 'title_cn', 'zh_title': 'title_cn', 'Title_EN': 'title_en', 'en_title': 'title_en',
+    'Year': 'year', 'Season': 'season', 'Episode': 'episode',
+    'Resolution': 'videoFormat', 'resolution': 'videoFormat',
+    'Source': 'resourceType', 'source': 'resourceType', 'Video_Codec': 'videoCodec',
+    'codec': 'videoCodec', 'HDR': 'effect', 'hdr': 'effect',
+    'Audio_Codec': 'audioCodec', 'Audio': 'audioCodec', 'audio': 'audioCodec',
+    'Channels': 'channels', 'Group': 'releaseGroup', 'ext': 'fileExt',
+}
+TEMPLATE_FIELDS = set(TEMPLATE_ALIASES) | set(TEMPLATE_ALIASES.values()) | {
+    'title', 'season_episode', 'bit_depth', 'fps', 'tmdbid', 'year_tag', 'tmdb_tag',
+    'production_country', 'release_type', 'edition', 'dolby_vision', 'dynamic_range',
+}
+
+
+def template_tags(template):
+    fields = set()
+    if not template.strip():
+        raise ValueError('命名模板不能为空')
+    for _, tag, spec, conversion in Formatter().parse(template):
+        if tag is not None:
+            if tag not in TEMPLATE_FIELDS or spec or conversion:
+                raise ValueError(f'不支持的模板占位符：{{{tag}}}')
+            fields.add(TEMPLATE_ALIASES.get(tag, tag))
+    return fields
+
+
+def render_filename(template, fields, extension, group_override=''):
+    tags = template_tags(template)
+    values = dict(fields)
+    values['fileExt'] = extension
+    if group_override:
+        values['releaseGroup'] = group_override
+    values = naming_values(values)
+    # A group separator is optional when the group itself is absent.
+    if not values.get('releaseGroup'):
+        template = re.sub(r'[-_. ]\{(?:Group|releaseGroup)\}', '', template)
+    name = template.format_map(defaultdict(str, values))
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name)
+    name = re.sub(r'\s*\.+\s*', '.', name).strip(' .-')
+    stem = name[:-len(extension)].rstrip(' .-') if extension and name.lower().endswith(extension.lower()) else name
+    if not stem:
+        raise ValueError('模板没有生成有效文件名')
+    if group_override and 'releaseGroup' not in tags:
+        stem += '-' + re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', group_override)
+    if re.fullmatch(r'(?i)(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])', stem.split('.')[0].rstrip()):
+        stem = '_' + stem
+    return stem + extension
+
+
+FOLDER_TEMPLATES = {
+    '片名 (年份) {tmdb-ID}': '{title}{year_tag}{tmdb_tag}',
+    '片名 (年份)': '{title}{year_tag}',
+    '仅片名': '{title}',
+}
+DEFAULT_FOLDER_TEMPLATE = next(iter(FOLDER_TEMPLATES.values()))
+SYMEDIA_115 = {
+    'movie': '{en_title}.{year}.{production_country}.{videoFormat}.{source}.{release_type}.{edition}.{dolby_vision}.{dynamic_range}.{videoCodec}.{audioCodec}-{releaseGroup}{fileExt}',
+    'tv': '{en_title}.{year}.{season_episode}.{videoFormat}.{resourceType}.{effect}.{videoCodec}.{audioCodec}-{releaseGroup}{fileExt}',
+}
+SYMEDIA_MOVIE_TAGS = ('production_country', 'release_type', 'edition', 'dolby_vision', 'dynamic_range')
+DEFAULT_SEASON_TEMPLATE = 'Season {season:02d}'
+FOLDER_FIELDS = TEMPLATE_FIELDS - {'ext', 'fileExt'}
+SHARED_TAGS = ('title', 'Title_CN', 'Title_EN', 'Year', 'Season', 'Episode', 'season_episode',
+               'Resolution', 'Source', 'Video_Codec', 'HDR', 'bit_depth', 'fps',
+               'Audio_Codec', 'Audio', 'Channels', 'Group', 'tmdbid', 'year_tag', 'tmdb_tag')
+
+
+def naming_values(fields):
+    values = dict(fields)
+    values.setdefault('title', values.get('title_cn', ''))
+    values.setdefault('title_cn', values.get('title', ''))
+    values.setdefault('title_en', values.get('en_title') or values['title_cn'])
+    year, tmdbid = values.get('year'), values.get('tmdbid')
+    values['year_tag'] = f' ({year})' if re.fullmatch(r'[0-9]{4}', str(year)) else ''
+    values['tmdb_tag'] = f' {{tmdb-{tmdbid}}}' if re.fullmatch(r'[1-9][0-9]*', str(tmdbid)) else ''
+    values.update({alias: values.get(key, '') for alias, key in TEMPLATE_ALIASES.items()})
+    return values
+
+
+def render_directory(template, values, allowed):
+    for _, tag, spec, conversion in Formatter().parse(template):
+        if tag is not None and (tag not in allowed or conversion or (spec and (tag, spec) != ('season', '02d'))):
+            raise ValueError(f'不支持的目录模板占位符：{{{tag}}}')
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', template.format_map(values)).strip(' .')
+    if not name:
+        raise ValueError('目录模板未生成有效名称')
+    if re.fullmatch(r'(?i)(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])', name.split('.')[0].rstrip()):
+        name = '_' + name
+    return name
+
+
+def archive_tag(source):
+    for parent in (Path(source).parent, Path(source).parent.parent):
+        match = re.search(r'\{tmdb-([1-9][0-9]*)\}$', parent.name, re.I)
+        if match:
+            return parent, int(match[1])
+    return None, None
+
+
+def remap_archive_path(path, old, new):
+    return new / path.relative_to(old) if path.is_relative_to(old) else path
+
+
+def media_folder(source, title, year=None, tmdbid=None, *, template=DEFAULT_FOLDER_TEMPLATE,
+                 title_cn='', title_en='', season=None, season_template=DEFAULT_SEASON_TEMPLATE, fields=None, repair=None):
+    source = Path(source)
+    title = str(title or source.stem)
+    year = str(year) if re.fullmatch(r'[0-9]{4}', str(year)) else ''
+    tmdbid = str(tmdbid) if re.fullmatch(r'[1-9][0-9]*', str(tmdbid)) else ''
+    values = dict(fields or {}, title=title, title_cn=title_cn or title, title_en=title_en or title,
+                  year=year, tmdbid=tmdbid)
+    values.setdefault('season', fmt_episode_part('S', season))
+    name = render_directory(template, defaultdict(str, naming_values(values)), FOLDER_FIELDS)
+    matching = next((parent for parent in source.parents
+                     if os.path.normcase(parent.name) == os.path.normcase(name)), None)
+    tagged, existing_id = archive_tag(source)
+    same_id = tagged is not None and str(existing_id) == tmdbid
+    root = matching or source.parent / name
+    if same_id:
+        root = tagged
+        if repair is not None and re.fullmatch(r'(?:\([0-9]{4}\)\s*)?\{tmdb-[0-9]+\}', tagged.name, re.I):
+            prefix = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', title).strip(' .') or '未命名'
+            root = tagged.with_name(f'{prefix} {tagged.name}')
+            repair.update(old=str(tagged), new=str(root))
+    if season is None:
+        return remap_archive_path(source.parent, tagged, root) if same_id else source.parent if matching else root
+    season_name = render_directory(season_template, {'season': season}, {'season'})
+    if same_id:
+        if source.parent.parent == tagged:
+            current_season = re.fullmatch(r'(?:Season\s*0*([0-9]+)|第0*([0-9]+)季|S0*([0-9]+))', source.parent.name, re.I)
+            if source.parent.name == season_name or (current_season and int(next(x for x in current_season.groups() if x is not None)) == season):
+                return root / source.parent.name
+        candidates = [p for p in tagged.iterdir() if p.is_dir() and re.fullmatch(r'Season\s*0*' + str(season), p.name, re.I)] if tagged.is_dir() else []
+        if len(candidates) == 1 and not (tagged / season_name).exists():
+            season_name = candidates[0].name
+    return root / season_name
+
+
+def directory_identity(path):
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or not info.st_ino
+            or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        return None
+    return [info.st_dev, info.st_ino, getattr(info, 'st_birthtime_ns', None)]
+
+
+def prepare_archive_directory(source, destination, created_dirs):
+    shared = Path(os.path.commonpath((source.parent, destination)))
+    current = shared
+    for name in destination.relative_to(shared).parts:
+        current = current / name
+        if current.is_symlink() or getattr(current, 'is_junction', lambda: False)():
+            raise OSError(f'目标文件夹是链接或目录联接：{current}')
+        try:
+            current.mkdir()
+        except FileExistsError:
+            if not current.is_dir() or current.is_symlink() or current.is_junction():
+                raise
+        else:
+            identity = directory_identity(current)
+            if identity is not None:
+                created_dirs.append({'path': str(current), 'identity': identity})
+
+
+def cleanup_archive_directories(records, report, moves=()):
+    candidates = []
+    for record in records:
+        if not isinstance(record, dict) or not isinstance(record.get('path'), str):
+            continue
+        path = Path(record['path'])
+        if not path.is_absolute() or '..' in path.parts or path == path.parent:
+            continue
+        for old, new in moves:
+            if path.is_relative_to(old):
+                path = remap_archive_path(path, old, new)
+                break
+        candidates.append((path, record.get('identity')))
+    for path, expected in sorted(candidates, key=lambda item: len(item[0].parts), reverse=True):
+        try:
+            identity = directory_identity(path)
+            if identity is None or identity != expected:
+                continue
+            if any(parent.is_symlink() or parent.is_junction() for parent in path.parents):
+                continue
+            if next(path.iterdir(), None) is not None:
+                continue
+            path.rmdir()  # Never remove contents, even if something arrived after the check.
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            report('WARNING', f'保留归档目录：{path}；{exc}')
+        else:
+            report('INFO', f'已清理空归档目录：{path}')
+
+
+def batch_conflicts(plan):
+    targets, sources = defaultdict(list), defaultdict(list)
+    reasons = defaultdict(set)
+    for i, item in enumerate(plan):
+        if 'error' in item or item.get('naming_error'):
+            continue
+        for row in (item, *item.get('subs', ())):
+            old, new = (os.path.normcase(os.path.abspath(row[key])) for key in ('old', 'new'))
+            sources[old].append(i)
+            targets[new].append(i)
+            if row is item and old != new and os.path.lexists(row['new']):
+                reasons[i].add(f"目标文件已存在：{Path(row['new']).name}")
+    for mapping, label in ((targets, '同批目标重名'), (sources, '同批重复使用源文件')):
+        for path, indexes in mapping.items():
+            if len(indexes) > 1:
+                for i in indexes:
+                    reasons[i].add(f'{label}：{Path(path).name}')
+    return {i: '；'.join(sorted(messages)) for i, messages in reasons.items()}
 
 
 def _load_cache():
@@ -414,9 +662,15 @@ def pick_best(results, media_type=None, year=None):
     return {"status": "manual" if pool else "not_found", "candidates": pool[:5]}
 
 
+def use_archive_id(video, parsed):
+    _, tmdbid = archive_tag(video)
+    if tmdbid and not parsed.get('lock'):
+        parsed['archive_tmdbid'] = tmdbid
+
+
 def resolve_title_cn(token, parsed):
-    lock = parsed.get("lock")
-    if lock and lock.get("tmdbid"):
+    lock = parsed.get("lock") or {"tmdbid": parsed.get("archive_tmdbid")}
+    if lock.get("tmdbid"):
         media_type = lock.get("type") or ("movie" if parsed.get("type") == "movie" else "tv")
         try:
             return {"status": "matched", "pick": tmdb_get_details(token, lock["tmdbid"], media_type)}
@@ -437,18 +691,44 @@ def resolve_title_cn(token, parsed):
     return pick_best(results, media_type=want, year=parsed.get("year"))
 
 
-def probe_mediainfo(path, mediainfo_path=None):
+def _mediainfo_cli_tracks(path, executable):
+    exe = Path(executable).resolve()
+    if not exe.is_file():
+        raise RuntimeError(f"找不到指定的 MediaInfo：{exe}")
     try:
-        from pymediainfo import MediaInfo
-    except Exception:
-        raise RuntimeError("pymediainfo 未安装")
-    if mediainfo_path:
-        mi = MediaInfo.parse(path, library_file=mediainfo_path)
+        result = subprocess.run([str(exe), "--Output=JSON", str(Path(path).absolute())],
+                                capture_output=True, encoding="utf-8-sig", errors="replace", timeout=60,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        result.check_returncode()
+        tracks = json.loads(result.stdout)["media"]["track"]
+        if not isinstance(tracks, list):
+            raise ValueError("track is not a list")
+        return [SimpleNamespace(track_type=row.get("@type"), width=row.get("Width"),
+                                height=row.get("Height"), format=row.get("Format"),
+                                frame_rate=row.get("FrameRate"), channel_s=row.get("Channels"),
+                                hdr_format=row.get("HDR_Format"),
+                                transfer_characteristics=row.get("transfer_characteristics"),
+                                bits_per_raw_sample=row.get("BitDepth"),
+                                color_space=row.get("ColorSpace"), bit_rate=row.get("BitRate"),
+                                overall_bit_rate=row.get("OverallBitRate"),
+                                format_profile=row.get("Format_Profile")) for row in tracks]
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise RuntimeError(f"MediaInfo 命令行调用失败：{exe}。请选择支持 --Output=JSON 的 CLI 版，或选 DLL。原因：{exc}") from exc
+
+
+def probe_mediainfo(path, mediainfo_path=None):
+    if mediainfo_path and Path(mediainfo_path).suffix.lower() == ".exe":
+        tracks = _mediainfo_cli_tracks(path, mediainfo_path)
     else:
-        mi = MediaInfo.parse(path)
-    video = next((t for t in mi.tracks if t.track_type == "Video"), None)
-    audio = next((t for t in mi.tracks if t.track_type == "Audio"), None)
-    general = next((t for t in mi.tracks if t.track_type == "General"), None)
+        from pymediainfo import MediaInfo
+        tracks = MediaInfo.parse(path, library_file=mediainfo_path).tracks
+    return _normalize_mediainfo(tracks)
+
+
+def _normalize_mediainfo(tracks):
+    video = next((t for t in tracks if t.track_type == "Video"), None)
+    audio = next((t for t in tracks if t.track_type == "Audio"), None)
+    general = next((t for t in tracks if t.track_type == "General"), None)
     if video is None:
         raise RuntimeError("no video stream (MediaInfo)")
     width = int(video.width or 0)
@@ -465,7 +745,7 @@ def probe_mediainfo(path, mediainfo_path=None):
         hdr = "SDR"
     a_codec = (getattr(audio, "format", "") or "") if audio else ""
     channels = int(getattr(audio, "channel_s", 0) or 0) if audio else 0
-    bits = getattr(video, "bits_per_raw_sample", None) or getattr(video, "bits_per_pixel", None)
+    bits = getattr(video, "bit_depth", None) or getattr(video, "bits_per_raw_sample", None)
     return {
         "resolution": "2160p" if width >= 3000 else "1080p" if width >= 1400 else "720p" if width >= 900 else "480p" if width >= 640 else f"{width}p",
         "width": width,
@@ -483,13 +763,15 @@ def probe_mediainfo(path, mediainfo_path=None):
     }
 
 
-def probe_any(path, engine="ffprobe", mediainfo_path=None):
+def probe_any(path, engine="ffprobe", mediainfo_path=None, ffprobe_path=None):
     if engine == "mediainfo":
-        try:
+        if mediainfo_path:
             return probe_mediainfo(path, mediainfo_path)
+        try:
+            return probe_mediainfo(path)
         except Exception:
             pass
-    return probe(path)
+    return probe(path, ffprobe_path)
 
 
 def iter_videos(root):
@@ -505,22 +787,24 @@ def find_subtitles(video: Path):
             if p.suffix.lower() in SUB_EXTS and p.name.startswith(video.stem + ".")]
 
 
-def plan_renames(root, rules_path, options_path, token=None, title_overrides=None,
-                 engine="ffprobe", mediainfo_path=None):
-    rules = load_rules(rules_path)
-    with open(options_path, encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
+def plan_renames(root, rules_path=None, options_path=None, token=None, title_overrides=None,
+                 engine="ffprobe", mediainfo_path=None, ffprobe_path=None):
+    rules, cfg = load_recognition(rules_path, options_path)
     plan = []
     for video in sorted(iter_videos(root)):
         try:
             parsed = parse_one(video.name, rules, cfg)
-            probed = probe_any(str(video), engine, mediainfo_path)
-            title_cn, tmdbid, status = "", None, "no_token"
+            use_archive_id(video, parsed)
+            probed = probe_any(str(video), engine, mediainfo_path, ffprobe_path)
+            title_cn, title_en, tmdbid, status = "", "", None, "no_token"
             if token:
                 res = resolve_title_cn(token, parsed)
                 if res.get("status") == "matched":
                     title_cn = res["pick"]["title_cn"]
+                    title_en = res["pick"].get("original_title", "")
                     tmdbid = res["pick"]["tmdbid"]
+                    parsed["matched_type"] = res["pick"].get("media_type")
+                    parsed["tmdb_year"] = res["pick"].get("year")
                     status = "matched"
                 elif res.get("status") == "manual":
                     status = "manual"
@@ -547,7 +831,7 @@ def plan_renames(root, rules_path, options_path, token=None, title_overrides=Non
                 suffix = s.name[len(video.stem):]
                 subs.append({"old": str(s), "new": str(new_video.with_name(Path(new_name).stem + suffix))})
             plan.append({"old": str(video), "new": str(new_video), "subs": subs,
-                         "status": status, "title_cn": title_cn, "tmdbid": tmdbid,
+                         "status": status, "title_cn": title_cn, "title_en": title_en, "tmdbid": tmdbid,
                          "parsed": parsed, "probed": probed})
         except Exception as e:
             plan.append({"old": str(video), "error": str(e)})
@@ -565,50 +849,380 @@ def preview(plan):
             print("    SUB", Path(s["old"]).name, "->", Path(s["new"]).name)
 
 
-def apply_plan(plan, log_path="rename_log.json"):
-    entries = []
-    for item in plan:
+def read_history(log_path):
+    path = Path(log_path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+
+    if isinstance(data, dict) and data.get("version") == 2:
+        batches = data.get("batches")
+    elif isinstance(data, dict) and isinstance(data.get("entries"), list):
+        batches = [{"id": "legacy", "created": data.get("created", ""), "entries": data["entries"]}]
+    else:
+        raise ValueError(f"无法识别历史记录格式：{path}")
+    if not isinstance(batches, list) or any(
+        not isinstance(batch, dict) or not isinstance(batch.get("entries"), list)
+        or any(not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("old", "new"))
+               for row in batch["entries"])
+        for batch in batches
+    ):
+        raise ValueError(f"历史记录结构不完整：{path}")
+    return batches
+
+
+def _save_history(log_path, batches):
+    path = Path(log_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=".rename-history-", suffix=".tmp", delete=False) as f:
+            temp = Path(f.name)
+            json.dump({"version": 2, "batches": batches}, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        temp.replace(path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def redact_log(text):
+    return re.sub(r"(?i)(api_key=)[^&\s\"']+", r"\1[REDACTED]", str(text))
+
+
+def _report(level, message):
+    print(f"[{level}] {redact_log(message)}")
+
+
+def _change_path(old, new, kind, action, report, counts):
+    label = f"{action} {kind}：{old} → {new}"
+    try:
+        if not old.exists():
+            report("WARNING", f"{label}；跳过：源文件不存在")
+            counts["skipped"] += 1
+            return False
+        if str(old) == str(new) or os.path.lexists(new):
+            reason = "文件名未变" if str(old) == str(new) else "目标文件已存在"
+            report("WARNING", f"{label}；跳过：{reason}")
+            counts["skipped"] += 1
+            return False
+        old.rename(new)
+    except OSError as exc:
+        counts["failed"] += 1
+        report("ERROR", f"{label}；失败：{type(exc).__name__}: {exc}")
+        return False
+    counts["changed"] += 1
+    report("INFO", f"{label}；成功")
+    return True
+
+
+def _finish_action(action, counts, started, report):
+    counts["elapsed"] = time.perf_counter() - started
+    level = "ERROR" if counts["failed"] else "WARNING" if counts["skipped"] else "INFO"
+    report(level, f"{action}结束：成功 {counts['changed']}，跳过 {counts['skipped']}，"
+                  f"失败 {counts['failed']}，耗时 {counts['elapsed']:.2f} 秒")
+    return counts
+
+
+def _persist_changes(log_path, batches, changed, report):
+    try:
+        _save_history(log_path, batches)
+    except OSError:
+        # Don't leave changes untracked if the history could not be saved.
+        counts = {"changed": 0, "skipped": 0, "failed": 0}
+        for old, new, kind in reversed(changed):
+            _change_path(new, old, kind, "保存失败回退", report, counts)
+        if counts["skipped"] or counts["failed"]:
+            raise RuntimeError("历史记录保存失败，且部分文件无法回退；请查看日志中的完整路径")
+        raise
+
+
+def classify_media(parsed, *paths):
+    aliases = {"movie": "movie", "tv": "tv", "episode": "tv"}
+    for candidate in (parsed.get("matched_type"), (parsed.get("lock") or {}).get("type")):
+        if candidate in aliases:
+            return aliases[candidate]
+    if any(parsed.get(k) is not None for k in ("season", "episode")):
+        return "tv"
+    if parsed.get("type") in aliases:
+        return aliases[parsed["type"]]
+    for path in paths:
+        name = Path(path).name
+        if re.search(r"(?i)(?:^|[\W_])(?:S\d{1,3}E\d{1,4}|E\d{1,4}|\d{1,2}x\d{1,3})(?=$|[\W_])", name):
+            return "tv"
+        if any(value is not None for value in chinese_fallback(name)):
+            return "tv"
+    return ""
+
+
+def apply_plan(plan, log_path="rename_log.json", report=_report):
+    started = time.perf_counter()
+    counts = {"changed": 0, "skipped": 0, "failed": 0}
+    batch_id = uuid4().hex[:12]
+    emit = lambda level, message: report(level, f"[{batch_id}] {message}")
+    emit("INFO", f"开始重命名：{len(plan)} 个视频；历史：{Path(log_path).absolute()}")
+    batches = read_history(log_path)
+    entries, changed, created_dirs = [], [], []
+    created = time.strftime("%Y-%m-%d %H:%M:%S")
+    conflicts = batch_conflicts(plan)
+    folder_moves = {}
+    repairs = defaultdict(list)
+    for i, item in enumerate(plan):
+        if repair := item.get('folder_repair'):
+            repairs[Path(repair['old']).absolute()].append((i, Path(repair['new']).absolute()))
+    for root, group in repairs.items():
+        targets = {target for _, target in group}
+        indexes = {i for i, item in enumerate(plan) if Path(item['old']).absolute().is_relative_to(root)}
+        target = group[0][1]
+        reason = None
+        if (len(targets) != 1 or indexes != {i for i, _ in group}
+                or sum(any(t == target for _, t in rows) for rows in repairs.values()) != 1
+                or any(i in conflicts or plan[i].get('error') or plan[i].get('naming_error') for i in indexes)):
+            reason = '同目录存在不一致的识别结果或命名冲突'
+        elif root.parent != target.parent or not root.is_dir() or root.is_symlink() or root.is_junction():
+            reason = '无法安全补全目录'
+        elif os.path.lexists(target):
+            reason = f'目录已存在，不合并：{target}'
+        else:
+            def scan_error(exc):
+                raise exc
+
+            try:
+                selected = {Path(plan[i]['old']).absolute() for i in indexes}
+                for folder_path, folders, files in os.walk(root, onerror=scan_error):
+                    base = Path(folder_path)
+                    if any((base / n).is_symlink() or (base / n).is_junction() for n in folders):
+                        reason = '目录包含链接或目录联接，未执行补全'
+                        break
+                    if any(base / n not in selected for n in files if Path(n).suffix.lower() in VIDEO_EXTS):
+                        reason = '补全目录名需要选中整个影视文件夹，请用「选择文件夹」导入'
+                        break
+            except OSError as exc:
+                reason = f'无法检查目录内容：{exc}'
+            for i in indexes if not reason else ():
+                item = plan[i]
+                for row in (item, *item.get('subs', ())):
+                    src, dest = Path(row['old']).absolute(), Path(row['new']).absolute()
+                    occupant = remap_archive_path(dest, target, root)
+                    if src != occupant and os.path.lexists(occupant):
+                        reason = f'目标文件已存在：{occupant}'
+                        break
+                if reason:
+                    break
+        if reason:
+            for i in indexes:
+                conflicts[i] = reason
+        else:
+            folder_moves[root] = target
+    applied_folders = {}
+    outcomes = []
+    for i, item in enumerate(plan):
+        outcome = {"old": item["old"], "new": item.get("new")}
+        outcomes.append(outcome)
+        if i in conflicts:
+            outcome.update(state="已跳过", detail=conflicts[i])
+            counts["skipped"] += 1 + len(item.get("subs", ()))
+            emit("WARNING", f"跳过视频及字幕：{item['old']} → {item['new']}；{conflicts[i]}")
+            continue
         if "error" in item:
+            outcome.update(state="预览失败", detail=item["error"])
+            counts["failed"] += 1
+            emit("ERROR", f"视频未执行：{item['old']}；预览失败：{redact_log(item['error'])}")
             continue
-        if Path(item["new"]).exists():
-            print("EXISTS, skip:", item["new"])
-            continue
-        os.replace(item["old"], item["new"])
-        entries.append({"old": item["old"], "new": item["new"]})
-        for s in item["subs"]:
-            if Path(s["new"]).exists():
-                print("EXISTS, skip sub:", s["new"])
+        actual_source = Path(item['old']).absolute()
+        if repair := item.get('folder_repair'):
+            root = Path(repair['old']).absolute()
+            target = folder_moves[root]
+            if root not in applied_folders:
+                if not _change_path(root, target, '目录', '补全', emit, counts):
+                    for j, _ in repairs[root]:
+                        if j != i:
+                            conflicts[j] = '目录补全失败'
+                    outcome.update(state='改名失败', detail='目录补全失败，详见日志')
+                    continue
+                applied_folders[root] = target
+                changed.append((root, target, '目录'))
+            actual_source = remap_archive_path(actual_source, root, target)
+        if item.get('wrap_folder'):
+            directory = Path(item['new']).absolute().parent
+            try:
+                if not actual_source.is_file():
+                    raise FileNotFoundError(actual_source)
+                prepare_archive_directory(actual_source, directory, created_dirs)
+            except OSError as exc:
+                reason = f'无法准备目标文件夹：{directory}；{exc}'
+                outcome.update(state='改名失败', detail=reason)
+                counts['failed'] += 1
+                counts['skipped'] += len(item.get('subs', ()))
+                emit('ERROR', reason)
                 continue
-            os.replace(s["old"], s["new"])
-            entries.append({"old": s["old"], "new": s["new"]})
-    with open(log_path, "w", encoding="utf-8") as f:
-        json.dump({"created": time.strftime("%Y-%m-%d %H:%M:%S"), "entries": entries},
-                  f, ensure_ascii=False, indent=2)
-    print(f"renamed {len(entries)} items, log -> {log_path}")
+        media_type = classify_media(item.get("parsed", {}), item["old"], item["new"])
+        for index, row in enumerate([item, *item["subs"]]):
+            kind = "视频" if index == 0 else "字幕"
+            original, new = Path(row["old"]).absolute(), Path(row["new"]).absolute()
+            old = remap_archive_path(original, root, target) if item.get('folder_repair') else original
+            if old == new and old != original and old.is_file():
+                entries.append({"old": str(original), "new": str(new), "kind": kind, "media_type": media_type,
+                                "title": item.get("title_cn") or "", "created": created})
+                if index == 0:
+                    outcome.update(state="已改名", detail="已补全目录，文件名未变")
+                continue
+            before = counts["failed"]
+            messages = []
+
+            def report_row(level, message):
+                messages.append(message)
+                emit(level, message)
+
+            if _change_path(old, new, kind, "重命名", report_row, counts):
+                if index == 0:
+                    outcome.update(state="已改名", detail="视频改名成功")
+                entries.append({"old": str(original), "new": str(new), "kind": kind, "media_type": media_type,
+                                "title": item.get("title_cn") or (item.get("parsed") or {}).get("title") or "",
+                                "created": time.strftime("%Y-%m-%d %H:%M:%S")})
+                changed.append((old, new, kind))
+            elif index == 0:
+                outcome.update(state="改名失败" if counts["failed"] > before else "已跳过",
+                               detail=messages[-1])
+                for sub in item["subs"]:
+                    counts["skipped"] += 1
+                    emit("WARNING", f"字幕跳过：{sub['old']} → {sub['new']}；关联视频未改名")
+                break
+            else:
+                outcome.update(state="已改名 · 字幕未全改",
+                               detail="视频已改名；部分字幕未改名，详见日志。")
+    if entries or applied_folders:
+        batches.append({"id": batch_id, "created": created, "entries": entries,
+                        "folder_repairs": [{"old": str(old), "new": str(new)} for old, new in applied_folders.items()],
+                        "created_dirs": created_dirs})
+        _persist_changes(log_path, batches, changed, emit)
+    counts["outcomes"] = outcomes
+    return _finish_action("重命名", counts, started, emit)
 
 
-def undo(log_path):
-    with open(log_path, encoding="utf-8") as f:
-        log = json.load(f)
-    for entry in reversed(log["entries"]):
-        if Path(entry["new"]).exists() and not Path(entry["old"]).exists():
-            os.replace(entry["new"], entry["old"])
-    print("undo done")
+def _find_undo_video(recorded, folder):
+    if recorded.is_file() and not recorded.is_symlink():
+        return recorded, None
+    if folder is not None:
+        found = None
+        for candidate in folder.rglob('*'):
+            if (os.path.normcase(candidate.name) == os.path.normcase(recorded.name)
+                    and candidate.is_file() and not candidate.is_symlink()):
+                if found is not None:
+                    return None, f'找到多个同名文件：{recorded.name}'
+                found = candidate
+        if found is not None:
+            return found, None
+    return None, f'找不到文件：{recorded}'
 
+
+def undo(log_path, report=_report, *, folder=None):
+    started = time.perf_counter()
+    counts = {"changed": 0, "skipped": 0, "failed": 0, "outcomes": []}
+    folder = Path(folder).absolute() if folder else None
+    if folder is not None and not folder.is_dir():
+        raise ValueError(f'撤销搜索目录不存在：{folder}')
+    batches = read_history(log_path)
+    batch = next((b for b in reversed(batches) if not b.get('undo_closed')
+                  and (b.get('folder_repairs') or any(not e.get('undone') for e in b['entries']))), None)
+    if batch is None:
+        report("WARNING", "没有可撤销的重命名记录")
+        return counts
+    emit = lambda level, message: report(level, f"[{batch.get('id', 'legacy')}] {message}")
+    emit("INFO", "开始撤销最近一批改名")
+    changed = []
+    stamp = time.strftime('%Y-%m-%d %H:%M:%S')
+    entries = batch['entries']
+    repairs = [(Path(row['old']), Path(row['new'])) for row in batch.get('folder_repairs', [])]
+    blocked = [(a, b) for a, b in repairs if os.path.lexists(a) or not b.is_dir() or b.is_symlink() or b.is_junction()]
+    if blocked:
+        counts['skipped'] += len(blocked)
+        emit('WARNING', '目录原名已占用或现目录不可用，本批未撤销')
+        return _finish_action('撤销', counts, started, emit)
+    def undo_target(path):
+        for old, new in repairs:
+            if path.is_relative_to(old):
+                return remap_archive_path(path, old, new)
+        return path
+
+    subtitles = {os.path.normcase(str(Path(e['new']).absolute())): e for e in entries
+                 if Path(e['new']).suffix.lower() in SUB_EXTS}
+    for entry in reversed(entries):
+        recorded, target = Path(entry['new']).absolute(), Path(entry['old']).absolute()
+        if entry.get('undone') or recorded.suffix.lower() in SUB_EXTS:
+            continue
+        try:
+            current, reason = _find_undo_video(recorded, folder)
+        except OSError as exc:
+            counts['failed'] += 1
+            emit('ERROR', f'搜索失败：{recorded}；{exc}')
+            continue
+        if current is None:
+            counts['skipped'] += 1
+            emit('WARNING', reason)
+            continue
+        target = undo_target(target)
+        if current != target:
+            if not _change_path(current, target, '视频', '撤销', emit, counts):
+                continue
+            changed.append((current, target, '视频'))
+        entry['undone'] = stamp
+        counts['outcomes'].append({'old': entry['old'], 'new': entry['new'],
+                                  'state': '已撤销', 'detail': '视频已恢复原名'})
+        prefix = current.stem + '.'
+        try:
+            for sub in current.parent.iterdir():
+                if (not sub.name.startswith(prefix) or sub.suffix.lower() not in SUB_EXTS
+                        or not sub.is_file() or sub.is_symlink()):
+                    continue
+                recorded_sub = recorded.with_name(sub.name)
+                sub_entry = subtitles.get(os.path.normcase(str(recorded_sub)))
+                if sub_entry is not None and sub_entry.get('undone'):
+                    continue
+                sub_target = (Path(sub_entry['old']).absolute() if sub_entry is not None
+                              else target.with_name(target.stem + sub.name[len(current.stem):]))
+                sub_target = undo_target(sub_target)
+                if sub == sub_target and sub_entry is not None:
+                    sub_entry['undone'] = stamp
+                    continue
+                if _change_path(sub, sub_target, '字幕', '撤销', emit, counts):
+                    changed.append((sub, sub_target, '字幕'))
+                    if sub_entry is not None:
+                        sub_entry['undone'] = stamp
+        except OSError as exc:
+            counts['failed'] += 1
+            emit('ERROR', f'扫描联动字幕失败：{current.parent}；{exc}')
+    restored_folders = []
+    for old, new in reversed(repairs):
+        if _change_path(new, old, '目录', '撤销补全', emit, counts):
+            changed.append((new, old, '目录'))
+            restored_folders.append((new, old))
+    if changed:
+        batch['undo_closed'] = stamp
+        _persist_changes(log_path, batches, changed, emit)
+        cleanup_archive_directories(batch.get('created_dirs', []), emit, restored_folders)
+        emit('INFO', '本批已退出撤销队列；详细操作仍保留在历史文件及日志。')
+    return _finish_action("撤销", counts, started, emit)
 
 def main():
     ap = argparse.ArgumentParser(description="video renamer reference")
-    ap.add_argument("root")
-    ap.add_argument("--rules", default="custom_words.txt")
-    ap.add_argument("--options", default="options.yaml")
+    ap.add_argument("root", nargs="?")
+    ap.add_argument("--rules", help="可选：自定义识别规则")
+    ap.add_argument("--options", help="可选：GuessIt YAML 配置")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--undo", metavar="LOG")
     ap.add_argument("--log", default="rename_log.json")
     args = ap.parse_args()
 
     if args.undo:
-        undo(args.undo)
+        undo(args.undo, folder=args.root)
         return
+
+    if not args.root:
+        ap.error("root is required unless using --undo")
 
     token = os.environ.get("TMDB_API_KEY") or os.environ.get("TMDB_API") or os.environ.get("TMDB_TOKEN")
     plan = plan_renames(args.root, args.rules, args.options, token=token)
