@@ -239,8 +239,12 @@ def parse_one(filename, rules, cfg):
         season = g.get("season") if g.get("season") is not None else zh_s
         episode = g.get("episode") if g.get("episode") is not None else zh_e
         ptype = "episode" if episode is not None or season is not None else (g.get("type") or "movie")
+    part = re.fullmatch(r'P([1-9][0-9]{0,3})-\1[-_.\s]+.+', Path(working).stem, re.I)
+    if part and not lock and episode is None:
+        season, episode, ptype = season if season is not None else 1, int(part[1]), 'episode'
     return {
-        "title": g.get("title") or "",
+        "title": '' if part and not lock else g.get("title") or "",
+        "part_filename": bool(part and not lock),
         "type": ptype,
         "season": season,
         "episode": episode,
@@ -465,7 +469,7 @@ def remap_archive_path(path, old, new):
 
 
 def media_folder(source, title, year=None, tmdbid=None, *, template=DEFAULT_FOLDER_TEMPLATE,
-                 title_cn='', title_en='', season=None, season_template=DEFAULT_SEASON_TEMPLATE, fields=None, repair=None):
+                 title_cn='', title_en='', season=None, season_template=DEFAULT_SEASON_TEMPLATE, fields=None, repair=None, retitle=False):
     source = Path(source)
     title = str(title or source.stem)
     year = str(year) if re.fullmatch(r'[0-9]{4}', str(year)) else ''
@@ -485,6 +489,9 @@ def media_folder(source, title, year=None, tmdbid=None, *, template=DEFAULT_FOLD
             prefix = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', title).strip(' .') or '未命名'
             root = tagged.with_name(f'{prefix} {tagged.name}')
             repair.update(old=str(tagged), new=str(root))
+        elif retitle and repair is not None and os.path.normcase(tagged.name) != os.path.normcase(name):
+            root = tagged.with_name(name)
+            repair.update(old=str(tagged), new=str(root), retitle=True)
     if season is None:
         return remap_archive_path(source.parent, tagged, root) if same_id else source.parent if matching else root
     season_name = render_directory(season_template, {'season': season}, {'season'})
@@ -788,17 +795,33 @@ def find_subtitles(video: Path):
 
 
 def plan_renames(root, rules_path=None, options_path=None, token=None, title_overrides=None,
-                 engine="ffprobe", mediainfo_path=None, ffprobe_path=None):
+                 engine="ffprobe", mediainfo_path=None, ffprobe_path=None, *, files=None, progress=None, canceled=None):
     rules, cfg = load_recognition(rules_path, options_path)
-    plan = []
-    for video in sorted(iter_videos(root)):
+    plan, matches, subtitle_dirs = [], {}, {}
+    videos = [Path(p) for p in files] if files is not None else sorted(iter_videos(root))
+    for index, video in enumerate(videos):
+        if canceled and canceled():
+            break
+        if progress:
+            progress(index + 1, len(videos), video.name)
         try:
             parsed = parse_one(video.name, rules, cfg)
             use_archive_id(video, parsed)
+            if parsed.get('part_filename'):
+                label = video.parent.name
+                if re.fullmatch(r'(?:Season\s*\d+|第\d+季)', label, re.I):
+                    label = video.parent.parent.name
+                bracket = re.match(r'^【([^】]+)】', label)
+                parsed['title'] = (bracket[1] if bracket else re.sub(r'\s*\{tmdb-\d+\}$', '', label)).strip()
             probed = probe_any(str(video), engine, mediainfo_path, ffprobe_path)
             title_cn, title_en, tmdbid, status = "", "", None, "no_token"
             if token:
-                res = resolve_title_cn(token, parsed)
+                lock = parsed.get('lock') or {}
+                key = (lock.get('tmdbid') or parsed.get('archive_tmdbid'), lock.get('type') or parsed.get('type'),
+                       parsed.get('title'), parsed.get('year'))
+                if key not in matches:
+                    matches[key] = resolve_title_cn(token, parsed)
+                res = matches[key]
                 if res.get("status") == "matched":
                     title_cn = res["pick"]["title_cn"]
                     title_en = res["pick"].get("original_title", "")
@@ -827,7 +850,12 @@ def plan_renames(root, rules_path=None, options_path=None, token=None, title_ove
             new_name = render(FILE_TPL, fields)
             new_video = video.with_name(new_name)
             subs = []
-            for s in find_subtitles(video):
+            if video.parent not in subtitle_dirs:
+                subtitle_dirs[video.parent] = [s for s in video.parent.iterdir()
+                                               if s.suffix.lower() in SUB_EXTS and s.is_file()]
+            for s in subtitle_dirs[video.parent]:
+                if not s.name.startswith(video.stem + '.'):
+                    continue
                 suffix = s.name[len(video.stem):]
                 subs.append({"old": str(s), "new": str(new_video.with_name(Path(new_name).stem + suffix))})
             plan.append({"old": str(video), "new": str(new_video), "subs": subs,
