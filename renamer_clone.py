@@ -1,4 +1,8 @@
 """Renamer - 完整 Fluent 版（仿 FilmNamer UI）"""
+from concurrent.futures import Future
+from threading import Event, Thread
+from queue import Empty, SimpleQueue
+
 import faulthandler
 import json
 import os
@@ -11,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QColor, QIcon, QPalette, QTextOption
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QFileDialog,
@@ -29,7 +33,7 @@ from qfluentwidgets import (
 import renamer
 
 
-APP_NAME = "Renamer"
+APP_NAME = "片鉴"
 SAMPLE = {
     "{Title_CN}": "盗梦空间",
     "{Title_EN}": "Inception",
@@ -156,6 +160,11 @@ class TMDBManualSearchDialog(QDialog):
         super().__init__(parent)
         self.token = token
         self.language = language
+        self._lookup = None
+        self._lookup_timer = QTimer(self)
+        self._lookup_timer.setInterval(50)
+        self._lookup_timer.timeout.connect(self._poll_lookup)
+        self.finished.connect(self._discard_lookup)
         self.setWindowTitle("TMDB 搜索")
         self.resize(540, 600)
         layout = QVBoxLayout(self)
@@ -167,13 +176,13 @@ class TMDBManualSearchDialog(QDialog):
         self.year_edit.setText(initial_year)
         self.type_combo = ComboBox(self)
         self.type_combo.addItems(["全部", "电视剧", "电影"])
-        search_btn = PushButton("搜索", self)
-        search_btn.clicked.connect(self._on_search)
+        self.search_btn = PushButton("搜索", self)
+        self.search_btn.clicked.connect(self._on_search)
         row = QHBoxLayout()
         row.addWidget(self.query_edit, 1)
         row.addWidget(self.year_edit)
         row.addWidget(self.type_combo)
-        row.addWidget(search_btn)
+        row.addWidget(self.search_btn)
         form.addRow("搜索条件", row)
         layout.addLayout(form)
 
@@ -186,16 +195,17 @@ class TMDBManualSearchDialog(QDialog):
         self.id_edit.setPlaceholderText("或输入 TMDB ID")
         self.id_type_combo = ComboBox(self)
         self.id_type_combo.addItems(["电视剧", "电影"])
-        id_btn = PushButton("按ID查询", self)
-        id_btn.clicked.connect(self._on_search_by_id)
+        self.id_btn = PushButton("按ID查询", self)
+        self.id_btn.clicked.connect(self._on_search_by_id)
         row2 = QHBoxLayout()
         row2.addWidget(self.id_edit, 1)
         row2.addWidget(self.id_type_combo)
-        row2.addWidget(id_btn)
+        row2.addWidget(self.id_btn)
         form2.addRow("TMDB ID", row2)
         layout.addLayout(form2)
 
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self._ok_btn = btns.button(QDialogButtonBox.Ok)
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
@@ -211,36 +221,82 @@ class TMDBManualSearchDialog(QDialog):
             it.setData(Qt.UserRole, c)
             self.result_list.addItem(it)
 
+    def _set_lookup_busy(self, busy):
+        for button in (self.search_btn, self.id_btn, self._ok_btn):
+            button.setEnabled(not busy)
+
+    def _start_lookup(self, work, apply, error_title):
+        if self._lookup is not None:
+            return
+        future = Future()
+        self._lookup = (future, apply, error_title)
+        self._set_lookup_busy(True)
+
+        def run():
+            # The worker owns no Qt objects; the dialog may close before it finishes.
+            try:
+                future.set_result(work())
+            except Exception as exc:
+                future.set_exception(exc)
+
+        Thread(target=run, daemon=True, name="tmdb-picker").start()
+        self._lookup_timer.start()
+
+    def _poll_lookup(self):
+        if self._lookup is None:
+            return
+        future, apply, error_title = self._lookup
+        if not future.done():
+            return
+        self._discard_lookup()
+        try:
+            result = future.result()
+        except Exception as exc:
+            QMessageBox.warning(self, error_title, renamer.redact_log(str(exc)))
+            return
+        apply(result)
+
+    def _discard_lookup(self, *_):
+        self._lookup_timer.stop()
+        self._lookup = None
+        self._set_lookup_busy(False)
+
+    def accept(self):
+        if self._lookup is None:
+            super().accept()
+
     def _on_search(self):
         query = self.query_edit.text().strip()
         if not query:
             return
         year = self.year_edit.text().strip()
-        try:
-            results = renamer.tmdb_search_multi(self.token, query, language=self.language)
-        except Exception as e:
-            QMessageBox.warning(self, "搜索失败", str(e))
-            return
-        best = renamer.pick_best(results, media_type=self._selected_type(), year=int(year) if year.isdigit() else None)
-        cands = best.get("candidates", [])
-        if not cands and best.get("pick"):
-            cands = [best["pick"]]
-        self._populate(cands)
+        token, language, media_type = self.token, self.language, self._selected_type()
+
+        def lookup():
+            results = renamer.tmdb_search_multi(token, query, language=language)
+            best = renamer.pick_best(results, media_type=media_type, year=int(year) if year.isdecimal() else None)
+            cands = best.get("candidates", [])
+            return cands or ([best["pick"]] if best.get("pick") else [])
+
+        self._start_lookup(lookup, self._populate, "搜索失败")
 
     def _on_search_by_id(self):
         raw = self.id_edit.text().strip()
-        if not raw.isdigit():
+        if not raw.isdecimal():
             return
         media_type = "tv" if self.id_type_combo.currentText() == "电视剧" else "movie"
-        try:
-            det = renamer.tmdb_get_details(self.token, int(raw), media_type, language=self.language)
-        except Exception as e:
-            QMessageBox.warning(self, "查询失败", str(e))
-            return
-        cand = {"tmdbid": det["tmdbid"], "media_type": det["media_type"], "title_cn": det["title_cn"],
-                "original_title": det.get("original_title") or "", "year": det.get("year") or ""}
-        self._populate([cand])
-        self.result_list.setCurrentRow(0)
+        token, language = self.token, self.language
+
+        def lookup():
+            det = renamer.tmdb_get_details(token, int(raw), media_type, language=language)
+            return {"tmdbid": det["tmdbid"], "media_type": det["media_type"], "title_cn": det["title_cn"],
+                    "original_title": det.get("original_title") or "", "year": det.get("year") or ""}
+
+        def apply(cand):
+            self._populate([cand])
+            self.result_list.setCurrentRow(0)
+
+        self._start_lookup(lookup, apply, "查询失败")
 
     def get_selected(self):
         it = self.result_list.currentItem()
@@ -336,6 +392,11 @@ class HomeInterface(QWidget):
         self._recognition_display = ("", "", "")
         self._preview_source = None
         self._preview_controls = None
+        self._batch = None
+        self._pending_batch = None
+        self._batch_timer = QTimer(self)
+        self._batch_timer.setInterval(35)
+        self._batch_timer.timeout.connect(self._poll_batch)
         self._init_ui()
         self.folder_edit.textEdited.connect(self._on_directory_edited)
         for field in (self.name_edit, self.year_edit, self.season_spin, self.offset_spin, self.suffix_edit):
@@ -432,6 +493,10 @@ class HomeInterface(QWidget):
         self.progress.setFixedHeight(5)
         self.progress.setVisible(False)
         layout.addWidget(self.progress)
+        self.cancel_btn = PushButton("取消后台任务", self)
+        self.cancel_btn.hide()
+        self.cancel_btn.clicked.connect(self._cancel_batch)
+        toolbar.addWidget(self.cancel_btn)
 
         self.table = TableWidget(self)
         self.table.setColumnCount(7)
@@ -484,6 +549,7 @@ class HomeInterface(QWidget):
             self._import_selection(files=files)
 
     def _clear_batch(self):
+        self._cancel_batch()
         self.plan = []
         self._preview_source = None
         self.table.setRowCount(0)
@@ -512,79 +578,98 @@ class HomeInterface(QWidget):
         self._clear_batch()
         self._on_preview()
 
-    def _build_plan(self):
-        self._apply_proxy()
-        renamer.CACHE_ENABLED = bool(self.win.config.get("enable_tmdb_cache"))
-        renamer.CACHE_HOURS = int(self.win.config.get("tmdb_cache_hours") or 72)
-        engine = self.win.config.get("analyze_engine") or "ffprobe"
-        mediainfo_path = self.win.config.get("mediainfo_path") or None
-        ffprobe_path = self.win.config.get("ffprobe_path") or None
-        if self.selected_files:
-            rules, cfg = renamer.load_recognition(self.win.config.get("rules_path"),
-                                                   self.win.config.get("options_path"))
-            plan = []
-            token = self._token()
-            for path in self.selected_files:
-                p = Path(path)
-                try:
-                    parsed = renamer.parse_one(p.name, rules, cfg)
-                    renamer.use_archive_id(p, parsed)
-                    probed = renamer.probe_any(str(p), engine, mediainfo_path, ffprobe_path)
-                    title_cn, title_en, tmdbid, status = parsed.get("title") or p.stem, "", None, "no_token"
-                    if token:
-                        res = renamer.resolve_title_cn(token, parsed)
-                        if res.get("status") == "matched":
-                            title_cn = res["pick"]["title_cn"]
-                            title_en = res["pick"].get("original_title", "")
-                            tmdbid = res["pick"]["tmdbid"]
-                            parsed["matched_type"] = res["pick"].get("media_type")
-                            parsed["tmdb_year"] = res["pick"].get("year")
-                            status = "matched"
-                        else:
-                            status = res.get("status") or "not_found"
-                            if res.get("status") == "error":
-                                status = f"error: {res.get('error')}"
-                    fields = renamer.build_fields(parsed, probed, title_cn, tmdbid, p.suffix.lower(), p.name)
-                    new_name = renamer.render(renamer.FILE_TPL, fields)
-                    new_video = p.with_name(new_name)
-                    subs = []
-                    for s in renamer.find_subtitles(p):
-                        suffix = s.name[len(p.stem):]
-                        subs.append({"old": str(s), "new": str(new_video.with_name(Path(new_name).stem + suffix))})
-                    plan.append({"old": str(p), "new": str(new_video), "subs": subs, "status": status,
-                                 "title_cn": title_cn, "title_en": title_en, "tmdbid": tmdbid, "parsed": parsed, "probed": probed})
-                except Exception as e:
-                    plan.append({"old": str(p), "error": str(e)})
-            return plan
-        folder = self.folder_edit.text().strip()
-        if not folder or not Path(folder).is_dir():
-            return []
-        return renamer.plan_renames(folder, self.win.config.get("rules_path"),
-                                    self.win.config.get("options_path"), token=self._token(),
-                                    engine=engine, mediainfo_path=mediainfo_path, ffprobe_path=ffprobe_path)
+    def _cancel_batch(self):
+        self._pending_batch = None
+        if self._batch is not None:
+            self._batch[1].set()
+            self.status_label.setText("已取消，等待当前操作结束")
+            self.cancel_btn.hide()
+
+    def _start_batch(self, work, done):
+        if self._batch is not None:
+            self._batch[1].set()
+            self._pending_batch = (work, done)
+            self.cancel_btn.show()
+            return
+        future, stop, progress = Future(), Event(), SimpleQueue()
+        self._batch = (future, stop, progress, done)
+        self.progress.setRange(0, 0)
+        self.progress.show()
+        self.cancel_btn.show()
+        self.apply_btn.setEnabled(False)
+        self._batch_timer.start()
+
+        def run():
+            try:
+                future.set_result(work(stop.is_set, lambda *value: progress.put(value)))
+            except Exception as exc:
+                future.set_exception(exc)
+
+        Thread(target=run, daemon=True).start()
+
+    def _poll_batch(self):
+        if self._batch is None:
+            return
+        future, stop, progress, done = self._batch
+        latest = None
+        for _ in range(128):
+            try:
+                latest = progress.get_nowait()
+            except Empty:
+                break
+        if latest and not stop.is_set():
+            index, total, name = latest
+            self.progress.setRange(0, total)
+            self.progress.setValue(index)
+            self.status_label.setText(f"处理中 {index}/{total}：{name}")
+        if not future.done():
+            return
+        self._batch = None
+        self._batch_timer.stop()
+        self.progress.hide()
+        self.cancel_btn.hide()
+        self.apply_btn.setEnabled(True)
+        pending, self._pending_batch = self._pending_batch, None
+        if pending:
+            self._start_batch(*pending)
+        elif not stop.is_set():
+            try:
+                done(future.result())
+            except Exception as exc:
+                self.win.log_error(exc)
+                self.status_label.setText("后台任务失败")
+                self.win.notify("error", "后台任务失败", renamer.redact_log(exc), self)
 
     def _on_preview(self):
         self.win.config.set("suffix", self.suffix_edit.text().strip())
-        self.progress.setVisible(True)
-        self.progress.setRange(0, 0)
-        self.status_label.setText("正在扫描并搜索 TMDB…")
-        started = time.perf_counter()
-        cfg = self.win.config
-        source = f"手选 {len(self.selected_files)} 个文件" if self.selected_files else self.folder_edit.text().strip() or "未选目录"
-        self.win.log(f"开始预览：{source}；引擎 {cfg.get('analyze_engine')}；"
-                     f"规则 {cfg.get('rules_path') or '无自定义'}；选项 {cfg.get('options_path') or 'GuessIt 默认'}", refresh=False)
-        source_key = self._source_key()
-        try:
-            if source_key != self._preview_source:
-                self.plan = self._build_plan()
-                self._preview_source = source_key
-        except Exception as e:
-            self._clear_batch()
-            self.win.log_error(e)
-            self.progress.setVisible(False)
-            self.win.notify("error", "预览失败", renamer.redact_log(e), self)
-            self.status_label.setText("预览失败")
+        key = self._source_key()
+        if key == self._preview_source:
+            if self._batch is None:
+                self._finish_preview(self.plan)
             return
+        files, folder = key
+        if not files and not folder:
+            return
+        self._apply_proxy()
+        cfg = self.win.config
+        renamer.CACHE_ENABLED = bool(cfg.get("enable_tmdb_cache"))
+        renamer.CACHE_HOURS = int(cfg.get("tmdb_cache_hours") or 72)
+        args = (folder, cfg.get("rules_path"), cfg.get("options_path"))
+        opts = dict(token=self._token(), engine=cfg.get("analyze_engine") or "ffprobe",
+                    mediainfo_path=cfg.get("mediainfo_path") or None,
+                    ffprobe_path=cfg.get("ffprobe_path") or None, files=files or None)
+
+        def finish(plan):
+            if self._source_key() == key:
+                self._preview_source = key
+                self._finish_preview(plan)
+
+        self._start_batch(lambda cancel, progress: renamer.plan_renames(*args, **opts, canceled=cancel, progress=progress), finish)
+        self.status_label.setText("正在扫描并搜索 TMDB…")
+
+    def _finish_preview(self, plan):
+        started = time.perf_counter()
+        self.plan = plan
         for item in self.plan:
             if "parsed" in item:
                 parsed = dict(item["parsed"])
@@ -592,7 +677,6 @@ class HomeInterface(QWidget):
                 item["parsed"] = parsed
         self.progress.setVisible(False)
         self._apply_overrides()
-        self._apply_source_inference()
         self._apply_blu_ray_inference()
         self._smart_prefill()
         self._preview_controls = self._control_values()
@@ -624,6 +708,7 @@ class HomeInterface(QWidget):
             parsed = dict(item["parsed"])
             if name:
                 item["title_cn"] = name
+                item["explicit_retitle"] = True
             if year.isdigit():
                 parsed["year"] = parsed["override_year"] = int(year)
             if season.lstrip("-").isdigit():
@@ -679,6 +764,8 @@ class HomeInterface(QWidget):
                                                         self.offset_spin, self.suffix_edit))
 
     def _on_apply(self):
+        if self._batch is not None:
+            return
         if not self.plan or self._preview_source != self._source_key() or self._preview_controls != self._control_values():
             self.win.notify("warning", "提示", "请先预览", self)
             return
@@ -820,10 +907,11 @@ class HomeInterface(QWidget):
                 source, title, year, item.get("tmdbid") or parsed.get("archive_tmdbid"), title_cn=title_cn, title_en=title_en,
                 template=config.get(f"{kind}_folder_template") or config.get("folder_template") or renamer.DEFAULT_FOLDER_TEMPLATE,
                 season=season, season_template=config.get("season_template") or renamer.DEFAULT_SEASON_TEMPLATE,
-                fields=fields, repair=repair)
+                fields=fields, repair=repair,
+                retitle=bool(item.get("explicit_retitle") or (item.get("status") == "matched" and item.get("title_cn"))))
             tagged, existing_id = renamer.archive_tag(source)
             same_archive = tagged is not None and str(existing_id) == str(item.get("tmdbid") or parsed.get("archive_tmdbid"))
-            if same_archive and (repair or source.parent == tagged and directory != tagged):
+            if same_archive and not repair.get("retitle") and (repair or source.parent == tagged and directory != tagged):
                 new_name = source.name
                 if group:
                     clean_group = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', group).rstrip(' .')
@@ -942,34 +1030,58 @@ class HomeInterface(QWidget):
         self._fill_table(self.plan)
 
     def _on_batch_search(self):
+        if self._batch is not None:
+            return
         token = self._token()
         if not token:
             self.win.notify("warning", "提示", "请先在设置里填 TMDB API Key", self)
             return
         self._apply_proxy()
-        changed = []
-        clean = self._preview_controls == self._control_values()
-        for item in self.plan:
-            if "error" in item:
-                continue
-            parsed = item.get("parsed", {})
-            query = parsed.get("title") or ""
-            if not query:
-                continue
-            try:
-                results = renamer.tmdb_search_multi(token, query, language=self.win.config.get("tmdb_language"))
-            except Exception as e:
-                self.win.notify("error", "批量搜索报错", str(e), self)
+        language = self.win.config.get("tmdb_language") or "zh-CN"
+        plan = self.plan
+        rows = [(i, dict(row.get('parsed', {}))) for i, row in enumerate(plan) if 'error' not in row]
+        if not rows:
+            return
+
+        def work(cancel, progress):
+            cache, picks, errors = {}, [], []
+            for index, (i, parsed) in enumerate(rows, 1):
+                if cancel():
+                    break
+                title = parsed.get('title') or ''
+                progress(index, len(rows), title)
+                if not title:
+                    continue
+                if title not in cache:
+                    try:
+                        cache[title] = renamer.tmdb_search_multi(token, title, language=language)
+                    except Exception as exc:
+                        cache[title] = []
+                        errors.append(renamer.redact_log(exc))
+                kind = 'movie' if parsed.get('type') == 'movie' else 'tv'
+                best = renamer.pick_best(cache[title], media_type=kind, year=parsed.get('year'))
+                if best.get('status') == 'matched':
+                    picks.append((i, best['pick']))
+            return picks, errors
+
+        def finish(result):
+            if self.plan is not plan:
                 return
-            want = "movie" if parsed.get("type") == "movie" else "tv"
-            best = renamer.pick_best(results, media_type=want, year=parsed.get("year"))
-            if best.get("status") == "matched":
-                self._apply_tmdb_pick(item, best["pick"])
-                changed.append(item)
-        self._apply_source_inference()
-        if changed:
-            self._finish_search_preview(changed, clean)
-        self.win.notify("success", "批量搜索", f"更新 {len(changed)} 个文件", self)
+            picks, errors = result
+            clean = self._preview_controls == self._control_values()
+            changed = []
+            for i, pick in picks:
+                self._apply_tmdb_pick(plan[i], pick)
+                changed.append(plan[i])
+            if changed:
+                self._finish_search_preview(changed, clean)
+            for error in errors:
+                self.win.log(f"批量搜索失败：{error}", "WARNING")
+            self.status_label.setText(f"批量搜索完成：更新 {len(changed)} 个文件，{len(errors)} 个查询失败")
+
+        self._start_batch(work, finish)
+        self.status_label.setText("正在批量搜索 TMDB…")
+
 
     def _show_context_menu(self, pos):
         rows = self._selected_rows()
@@ -1721,7 +1833,7 @@ class AboutInterface(QWidget):
         card = CardWidget(self)
         inner = QVBoxLayout(card)
         inner.setSpacing(8)
-        layout.addWidget(page_heading(self, "关于 Renamer", "影视文件重命名与归档"))
+        layout.addWidget(page_heading(self, f"关于 {APP_NAME}", "影视文件重命名与归档"))
         inner.setContentsMargins(18, 16, 18, 16)
         title = StrongBodyLabel("识别与分析", card)
         desc = BodyLabel("基于 guessit + TMDB + ffprobe 的视频重命名工具。", card)
