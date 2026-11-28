@@ -10,7 +10,7 @@ Windows 单文件版：[GitHub Releases](https://github.com/Hy360032/video-renam
 - ffprobe / MediaInfo 双引擎元数据分析
 - TMDB v3 API Key 补中文名、搜索/批量搜索、TMDB 缓存
 - 蓝光/REMUX 推断（无损音频 + 码率）
-- Fluent UI（PySide6 + PySide6-Fluent-Widgets）：主页、历史、日志、设置、关于
+- Fluent UI（PySide6 + PySide6-Fluent-Widgets）：影视工作台、批次历史、运行日志、设置、关于，支持浅色和深色主题
 - 预览 / 执行重命名 / JSON 日志撤销 / 字幕联动
 - 崩溃保护（faulthandler + crash.log）
 
@@ -42,7 +42,8 @@ python build_windows.py D:/Downloads/片鉴.exe
 ## 说明
 - 默认使用 GuessIt 自带规则和中文季集兜底，不读取外部识别文件。需要时在「设置 → 高级设置」选用，也可在命令行传入 `--rules` 和 `--options`。
 - TMDB API Key 走 v3 api_key 查询参数；本机直连 TMDB 不通时在设置页开启代理。
-- 命名模板与 Symedia 兼容，默认使用中文标题。
+- 命名模板与 Symedia 兼容，默认使用中文标题。电影和剧集可各自恢复默认模板，保存设置后生效。
+- 运行日志按批次汇总并合并重复异常；改名前后的文件名可在历史记录中双击批次查看。
 
 ## 外部依赖
 - 仓库保留可选的 `custom_words.txt`（上游：https://github.com/Hy360032/my-symedia-rule）与 `options.yaml`，不需要随 EXE 分发。
