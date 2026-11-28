@@ -435,14 +435,16 @@ class HistoryTests(unittest.TestCase):
         expected_pairs = {(item['old'], item['new']) for item in entries}
 
         home._run_file_action('重命名', renamer.apply_plan, home.plan, self.history)
-        self.assertEqual(win.history.table.rowCount(), 1)
+        self.assertEqual(len(win.history.row_batches), 1)
+        self.assertEqual(win.history.table.rowCount(), 2)
         batches = renamer.read_history(self.history)
         self.assertEqual(len(batches), 1)
         self.assertEqual({(entry['old'], entry['new']) for entry in batches[0]['entries']}, expected_pairs)
         self.assertTrue(all(not Path(old).exists() and Path(new).exists() for old, new in expected_pairs))
 
         home._run_file_action('撤销', renamer.undo, self.history)
-        self.assertEqual(win.history.table.rowCount(), 1)
+        self.assertEqual(len(win.history.row_batches), 1)
+        self.assertEqual(win.history.table.rowCount(), 2)
         self.assertTrue(all(entry.get('undone') for entry in renamer.read_history(self.history)[0]['entries']))
         self.assertTrue(all(Path(old).exists() and not Path(new).exists() for old, new in expected_pairs))
         self.assertEqual([level for level, _ in self.logs], ['INFO', 'INFO'], self.logs)
@@ -651,10 +653,12 @@ class HistoryTests(unittest.TestCase):
         batches = renamer.read_history(self.history)
         self.assertEqual([entry['media_type'] for entry in batches[-1]['entries']], ['tv', 'tv', 'movie'])
         history = HistoryInterface(SimpleNamespace(config={'log_path': str(self.history)}))
-        self.assertEqual(history.table.rowCount(), 2)
-        self.assertEqual(history.table.item(0, 2).text(), '混合')
-        self.assertEqual(history.table.item(0, 3).text(), '3')
-        self.assertEqual(history.table.item(1, 2).text(), '混合')
+        first, second = history.row_batches
+        self.assertEqual(history.table.item(first, 2).text(), '混合')
+        self.assertEqual(history.table.item(first, 3).text(), '3')
+        self.assertEqual(history.table.item(second, 2).text(), '混合')
+        self.assertEqual(history.table.rowCount(), 4)
+        self.assertEqual(history.table.item(second - 1, 0).text(), '日期未知')
 
     def test_explicit_probe_paths(self):
         ff = self.root / 'ffprobe custom.exe'
@@ -775,6 +779,91 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(logs[-1], ('保存设置失败：无法写入配置文件', 'ERROR'))
             self.assertEqual(cfg.get('movie_file_template'), '{Title_CN}{Year}{ext}')
 
+    def test_batch_table_selection_color_before_mouse_release(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from renamer_clone import QApplication, BatchTable, QTableWidgetItem, Theme, qconfig, setTheme
+
+        app = QApplication.instance() or QApplication([])
+        theme = qconfig.get(qconfig.themeMode)
+        table = BatchTable(None)
+        table.setSelectionBehavior(table.SelectionBehavior.SelectRows)
+        table.setColumnCount(3)
+        table.setRowCount(2)
+        for row in range(2):
+            for col in range(3):
+                table.setItem(row, col, QTableWidgetItem('Item'))
+        table.resize(420, 160)
+        table.show()
+        try:
+            for mode, expected in ((Theme.LIGHT, '#e8f5f2'), (Theme.DARK, '#24464a')):
+                with self.subTest(theme=mode):
+                    setTheme(mode)
+                    table.clearSelection()
+                    app.processEvents()
+                    table.activateWindow()
+                    table.setFocus()
+                    app.processEvents()
+                    rect = table.visualItemRect(table.item(1, 1))
+                    view = table.viewport()
+                    QTest.mousePress(view, Qt.LeftButton, pos=rect.center())
+                    try:
+                        QTest.qWait(180)
+                        self.assertIn(1, table.delegate.selectedRows)
+                        shot = view.grab()
+                        pos = rect.topRight() * shot.devicePixelRatio()
+                        self.assertEqual(shot.toImage().pixelColor(pos.x() - 15, pos.y() + 7).name(), expected)
+                    finally:
+                        QTest.mouseRelease(view, Qt.LeftButton, pos=rect.center())
+                    shot = view.grab()
+                    self.assertEqual(shot.toImage().pixelColor(pos.x() - 15, pos.y() + 7).name(), expected)
+                    self.assertTrue(table.hasFocus())
+                    styled = shot.toImage()
+                    table.clearFocus()
+                    app.processEvents()
+                    self.assertEqual(view.grab().toImage(), styled, 'Focus must not add a row or cell outline')
+        finally:
+            table.close()
+            setTheme(theme)
+
+    def test_log_details_persist_as_one_record_per_batch(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from renamer_clone import QApplication, HomeInterface, LogInterface, MainWindow, PlainTextEdit
+
+        app = QApplication.instance() or QApplication([])
+        win = SimpleNamespace(config={'suffix': '', 'log_path': str(self.history),
+                                      'app_log_path': str(self.root / 'app.log')},
+                              notify=lambda *_: None, history=SimpleNamespace(refresh=lambda: None))
+        win.log = lambda *args, **kwargs: MainWindow.log(win, *args, **kwargs)
+        win.log_page = LogInterface(win)
+        home = HomeInterface(win)
+        home._apply_overrides = lambda: None
+        home.plan = self.plan('sample-old', 'sample-new', subs=True)
+        home.plan[0].update(probed={'video_codec_raw': 'hevc'}, status='matched')
+        home._finish_preview(home.plan)
+        home._run_file_action('重命名', renamer.apply_plan, home.plan, self.history)
+        home._run_file_action('撤销', renamer.undo, self.history)
+        page = LogInterface(win)  # Reload from disk, not from the active workbench.
+        self.assertEqual(page.events.count(), 3)
+        for row, (action, source, target) in enumerate((('预览完成', 'sample-old', 'sample-new'),
+                                                        ('重命名结束', 'sample-old', 'sample-new'),
+                                                        ('撤销结束', 'sample-new', 'sample-old'))):
+            item = page.events.item(row)
+            page.events.itemClicked.emit(item)
+            from PySide6.QtWidgets import QTextBrowser
+            detail = page.events.itemWidget(page.events.item(row + 1)).findChild(QTextBrowser).toPlainText()
+            self.assertIn("原路径", detail)
+            self.assertIn("目标", detail)
+            self.assertIn(action, detail)
+            self.assertIn('操作明细', detail)
+            self.assertIn(source + '.mkv', detail)
+            self.assertIn(target + '.zh.ass', detail)
+            self.assertLess(detail.index(source + '.mkv'), detail.index(target + '.mkv'))
+            page.events.itemClicked.emit(item)
+        self.assertTrue((self.root / 'sample-old.mkv').exists())
+        self.assertTrue((self.root / 'sample-old.zh.ass').exists())
+
     def test_gui_history_and_log_filters(self):
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
         from renamer_clone import QApplication, HistoryInterface, LogInterface, MainWindow
@@ -787,39 +876,72 @@ class HistoryTests(unittest.TestCase):
         self.apply(self.plan('c', 'd'))
         history = HistoryInterface(win)
         from renamer_clone import MessageBoxBase, PlainTextEdit, QMessageBox
-        self.assertEqual(history.table.rowCount(), 2)
-        self.assertEqual(history.table.item(0, 3).text(), '1')
-        self.assertEqual(history.table.item(1, 3).text(), '2')
+        self.assertEqual(history.table.rowCount(), 3)
+        self.assertEqual(list(history.row_batches), [1, 2])
+        self.assertEqual(history.table.item(1, 3).text(), '1')
+        self.assertEqual(history.table.item(2, 3).text(), '2')
+        self.assertEqual(history.table.columnSpan(0, 0), 5)
         renamer.undo(self.history, self.report)
         history.refresh()
         with patch.object(MessageBoxBase, 'exec', lambda dialog: self.assertEqual(
                 dialog.findChild(PlainTextEdit).toPlainText(), '原文件名：c.mkv\n新文件名：d.mkv\n状态：已撤销')):
-            history.table.cellDoubleClicked.emit(0, 1)
+            history.status_filter.setCurrentText('已撤销')
+            self.assertEqual(history.summary.text(), '显示 1 / 2 个批次')
+            self.assertEqual(list(history.row_batches), [1])
+            with patch.object(MessageBoxBase, 'exec') as open_details:
+                history.table.cellDoubleClicked.emit(0, 0)
+                open_details.assert_not_called()
+            history.search_edit.setText('没有这部片')
+            self.assertEqual(history.table.rowCount(), 0)
+            self.assertEqual(history.empty.text(), '没有符合条件的记录')
+            history.search_edit.setText(history.history_entries[0][1])
+            self.assertEqual(list(history.row_batches), [1])
+            history.table.cellDoubleClicked.emit(1, 1)
         with patch.object(QMessageBox, 'question', return_value=QMessageBox.Yes):
-            history.clear_btn.click()
+            history.hide_action.trigger()
         self.assertEqual(history.table.rowCount(), 0)
         self.assertEqual(len(renamer.read_history(self.history)), 2)
         self.assertEqual(renamer.undo(self.history, self.report)['changed'], 2)
         MainWindow.log(win, 'failed?api_key=example&x=1\n  traceback detail', 'ERROR', refresh=False)
         MainWindow.log(win, 'unrelated', 'INFO', refresh=False)
         logs = LogInterface(win)
-        logs.level_combo.setCurrentText('ERROR')
-        self.assertIn('traceback detail', logs.text.toPlainText())
-        self.assertNotIn('unrelated', logs.text.toPlainText())
+        logs.level_tabs['错误'][1].click()
+        self.assertEqual(logs.level_combo.currentText(), 'ERROR')
+        self.assertEqual(logs.events.count(), 1)
+        item = logs.events.item(0)
+        logs.events.itemClicked.emit(item)
+        self.assertEqual(logs.events.count(), 2)
+        panel = logs.events.itemWidget(logs.events.item(1))
+        from PySide6.QtWidgets import QTextBrowser
+        self.assertIn("traceback detail", panel.findChild(QTextBrowser).toPlainText())
+        logs.events.itemClicked.emit(item)
+        self.assertEqual(logs.events.count(), 1)
+        self.assertIn('traceback detail', logs._raw_text)
+        self.assertNotIn('unrelated', logs._raw_text)
         self.assertNotIn('example', app_log.read_text(encoding='utf-8'))
         logs.search_edit.setText('TRACEBACK')
-        self.assertIn('traceback detail', logs.text.toPlainText())
-        self.assertEqual(logs.summary.text(), '显示 1 / 2 条')
+        self.assertIn('traceback detail', logs._raw_text)
+        self.assertEqual(logs.summary.text(), '显示 1 / 2 条，1 个错误，0 个警告')
+        from renamer_clone import QFileDialog, InfoBar
+        with patch.object(InfoBar, 'success'), patch.object(QApplication, 'clipboard') as clipboard:
+            logs.copy_btn.click()
+            clipboard.return_value.setText.assert_called_once_with(logs._raw_text)
+        export = self.root / 'filtered.log'
+        with patch.object(QFileDialog, 'getSaveFileName', return_value=(str(export), '')):
+            logs.export_btn.click()
+        self.assertEqual(export.read_text(encoding='utf-8'), logs._raw_text)
         logs.search_edit.setText('unrelated')
-        self.assertEqual(logs.text.toPlainText(), '')
+        self.assertEqual(logs._raw_text, '')
         logs.level_combo.setCurrentText('全部')
-        self.assertIn('unrelated', logs.text.toPlainText())
+        self.assertIn('unrelated', logs._raw_text)
         with patch.object(QMessageBox, 'question', return_value=QMessageBox.No):
             logs._on_clear()
         self.assertTrue(app_log.read_text(encoding='utf-8'))
         with patch.object(QMessageBox, 'question', return_value=QMessageBox.Yes):
             logs._on_clear()
-        self.assertEqual(logs.summary.text(), '显示 0 / 0 条')
+        self.assertEqual(logs.summary.text(), '共 0 条日志，0 个错误，0 个警告')
+        self.assertFalse(logs.export_btn.isEnabled())
+        self.assertFalse(logs.copy_btn.isEnabled())
         history.refresh()
         self.assertEqual(history.table.rowCount(), 0)
         self.assertEqual(len(renamer.read_history(self.history)), 2)
