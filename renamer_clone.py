@@ -2570,6 +2570,7 @@ class LogInterface(QWidget):
         self.level_combo.currentIndexChanged.connect(self._render)
         self.search_edit.textChanged.connect(self._render)
         qconfig.themeChangedFinished.connect(self.events.viewport().update)
+        qconfig.themeChangedFinished.connect(self._refresh_detail_theme)
         self.records = []
         self.load_error = ""
         layout.addWidget(panel, 1)
@@ -2720,10 +2721,23 @@ class LogInterface(QWidget):
         text.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         text.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
         text.document().setDocumentMargin(12)
+        text.setObjectName("logBatchDetail")
+        themed_style(text,
+                     "#logBatchDetail { background: #f5f8fb; color: #203343; border: 1px solid #dce7ec; border-radius: 6px; }",
+                     "#logBatchDetail { background: #17232f; color: #edf4fa; border: 1px solid #334657; border-radius: 6px; }")
+        text._batch_content = content
         text.setHtml(self._detail_html(content))
         layout.addWidget(text, 1)
         self.events.setItemWidget(detail, panel)
         self.events.scrollToItem(detail)
+
+    def _refresh_detail_theme(self):
+        panel = self.events.itemWidget(self._detail) if self._detail is not None else None
+        if panel is not None:
+            text = panel.findChild(QTextBrowser)
+            position = text.verticalScrollBar().value()
+            text.setHtml(self._detail_html(text._batch_content))
+            text.verticalScrollBar().setValue(position)
 
     @staticmethod
     def _detail_html(content):
