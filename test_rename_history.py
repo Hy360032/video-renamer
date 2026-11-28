@@ -864,6 +864,37 @@ class HistoryTests(unittest.TestCase):
         self.assertTrue((self.root / 'sample-old.mkv').exists())
         self.assertTrue((self.root / 'sample-old.zh.ass').exists())
 
+    def test_expanded_log_detail_follows_theme(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtGui import QColor
+        from PySide6.QtWidgets import QTextBrowser
+        from renamer_clone import QApplication, LogInterface, Theme, qconfig, setTheme
+
+        app = QApplication.instance() or QApplication([])
+        path = self.root / 'app.log'
+        path.write_text('[2026-11-29 00:24:53] [INFO] 预览完成：1 个文件\n', encoding='utf-8')
+        page = LogInterface(SimpleNamespace(config={'app_log_path': str(path)}))
+        theme = qconfig.get(qconfig.themeMode)
+        page.resize(900, 620)
+        page.show()
+        try:
+            setTheme(Theme.LIGHT)
+            page._toggle_detail(page.events.item(0))
+            text = page.events.itemWidget(page.events.item(1)).findChild(QTextBrowser)
+            for mode, background, foreground in ((Theme.LIGHT, '#f5f8fb', '#203343'),
+                                                  (Theme.DARK, '#17232f', '#edf4fa'),
+                                                  (Theme.LIGHT, '#f5f8fb', '#203343')):
+                setTheme(mode)
+                app.processEvents()
+                self.assertEqual(page.events.count(), 2)
+                image = text.viewport().grab().toImage()
+                self.assertEqual(image.pixelColor(image.width() - 4, image.height() - 4).name(), background)
+                self.assertEqual(text.document().begin().begin().fragment().charFormat().foreground().color(), QColor(foreground))
+                self.assertIn('此旧日志未保存逐项明细', text.toPlainText())
+        finally:
+            page.close()
+            setTheme(theme)
+
     def test_gui_history_and_log_filters(self):
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
         from renamer_clone import QApplication, HistoryInterface, LogInterface, MainWindow
