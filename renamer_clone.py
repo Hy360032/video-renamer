@@ -12,23 +12,27 @@ import sys
 import time
 import traceback
 from pathlib import Path
+from html import escape
+from datetime import date, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PySide6.QtCore import QEvent, QObject, QRectF, QTimer, QUrl, Qt
-from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPalette, QPen, QSyntaxHighlighter, QTextCharFormat, QTextOption
+from PySide6.QtCore import QSize, QEvent, QObject, QRectF, QTimer, QUrl, Qt
+from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPalette, QPen, QPixmap, QTextOption
 from PySide6.QtWidgets import (
     QWidget, QAbstractButton, QVBoxLayout, QHBoxLayout, QFormLayout, QFileDialog,
     QHeaderView, QAbstractItemView, QTableWidgetItem, QProgressBar,
-    QApplication, QMenu, QInputDialog, QDialog, QListWidget,
-    QListWidgetItem, QDialogButtonBox, QMessageBox, QLabel, QSizePolicy, QStackedLayout,
+    QApplication, QMenu, QInputDialog as QtInputDialog, QDialog, QListWidget,
+    QListWidgetItem, QDialogButtonBox, QMessageBox as QtMessageBox, QLabel, QSizePolicy, QStackedLayout, QStyle, QStyledItemDelegate, QTextBrowser,
 )
 from qfluentwidgets import (
     FluentWindow, FluentIcon, NavigationItemPosition, setTheme, setThemeColor, Theme,
-    InfoBar, InfoBarPosition, CardWidget, StrongBodyLabel, BodyLabel, MessageBoxBase,
+    InfoBar, InfoBarPosition, IconWidget, CardWidget, StrongBodyLabel, BodyLabel, MessageBoxBase,
     CaptionLabel, LineEdit, PasswordLineEdit, ComboBox, SwitchButton,
     PushButton, PrimaryPushButton, TableWidget, ScrollArea, HyperlinkLabel, PlainTextEdit, setCustomStyleSheet, isDarkTheme, qconfig,
 )
+
+from qfluentwidgets.components.widgets.table_view import TableItemDelegate
 
 import renamer
 
@@ -130,6 +134,100 @@ class Config:
         self.save()
 
 
+class OwnerModal(MessageBoxBase):
+    def __init__(self, parent):
+        self._owner_drag = None
+        super().__init__(parent)
+        self.setDraggable(False)
+        self._owner = parent
+        parent.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "_owner", None) and event.type() == QEvent.Resize:
+            self.resize(event.size())
+        if obj is self.windowMask:
+            kind = event.type()
+            owner = self.parentWidget()
+            if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                bar = getattr(owner, "titleBar", None)
+                if bar and bar.isVisible() and not owner.isMaximized() and not owner.isFullScreen():
+                    cursor = event.globalPosition().toPoint()
+                    pos = bar.mapFromGlobal(cursor)
+                    if bar.rect().contains(pos) and bar.canDrag(pos) and not isinstance(bar.childAt(pos), QAbstractButton):
+                        self._owner_drag = (cursor, owner.pos())
+                        return True
+            elif kind == QEvent.MouseMove and self._owner_drag is not None:
+                if owner and event.buttons() & Qt.LeftButton:
+                    cursor, origin = self._owner_drag
+                    owner.move(origin + event.globalPosition().toPoint() - cursor)
+                    return True
+                self._owner_drag = None
+            elif kind == QEvent.MouseButtonRelease:
+                self._owner_drag = None
+        return super().eventFilter(obj, event)
+
+
+def exec_owned_dialog(dialog, parent):
+    """Embed a Qt dialog so its controls remain modal without a second movable window."""
+    owner = parent.window()
+    if isinstance(owner, OwnerModal):
+        owner = owner.parentWidget()
+    if not getattr(owner, "titleBar", None):
+        return dialog.exec()
+    overlay = OwnerModal(owner)
+    overlay.buttonGroup.hide()
+    overlay.viewLayout.setContentsMargins(14, 12, 14, 12)
+    if dialog.windowTitle():
+        overlay.viewLayout.addWidget(styled_label(overlay.widget, dialog.windowTitle(), size=17, weight=700))
+    hint = dialog.sizeHint()
+    overlay.widget.setFixedWidth(min(owner.width() - 32, max(dialog.minimumWidth() + 28, hint.width() + 28, 370)))
+    dialog.setParent(overlay.widget, Qt.Widget)
+    overlay.viewLayout.addWidget(dialog)
+    dialog.finished.connect(overlay.done)
+    dialog.show()
+    try:
+        return overlay.exec()
+    finally:
+        dialog.finished.disconnect(overlay.done)
+        dialog.hide()
+        dialog.setParent(None)
+        overlay.deleteLater()
+
+
+
+
+
+class QInputDialog(QtInputDialog):
+    @classmethod
+    def getInt(cls, parent, title, label, value, low, high):
+        dialog = cls(parent)
+        dialog.setWindowTitle(title)
+        dialog.setLabelText(label)
+        dialog.setInputMode(cls.IntInput)
+        dialog.setIntRange(low, high)
+        dialog.setIntValue(value)
+        accepted = bool(exec_owned_dialog(dialog, parent))
+        return (dialog.intValue() if accepted else value), accepted
+
+
+class QMessageBox(QtMessageBox):
+    @classmethod
+    def _show(cls, parent, icon, title, text, buttons, default):
+        dialog = cls(icon, title, text, buttons, parent)
+        dialog.setDefaultButton(default)
+        exec_owned_dialog(dialog, parent)
+        clicked = dialog.clickedButton()
+        return dialog.standardButton(clicked) if clicked is not None else cls.NoButton
+
+    @classmethod
+    def question(cls, parent, title, text, buttons, default):
+        return cls._show(parent, cls.Question, title, text, buttons, default)
+
+    @classmethod
+    def warning(cls, parent, title, text):
+        return cls._show(parent, cls.Warning, title, text, cls.Ok, cls.Ok)
+
+
 class TMDBSelectionDialog(QDialog):
     def __init__(self, candidates, parent=None):
         super().__init__(parent)
@@ -156,9 +254,9 @@ class TMDBSelectionDialog(QDialog):
         return self.candidates[0] if self.candidates else None
 
 
-class TMDBManualSearchDialog(QDialog):
+class TMDBManualSearchDialog(OwnerModal):
     def __init__(self, token, initial_query="", initial_year="", language="zh-CN", parent=None):
-        super().__init__(parent)
+        super().__init__(parent.window())
         self.token = token
         self.language = language
         self.report_error = None
@@ -167,75 +265,149 @@ class TMDBManualSearchDialog(QDialog):
         self._lookup_timer.setInterval(50)
         self._lookup_timer.timeout.connect(self._poll_lookup)
         self.finished.connect(self._discard_lookup)
-        self.setWindowTitle("TMDB 搜索")
-        self.resize(540, 600)
-        layout = QVBoxLayout(self)
+        self.setWindowTitle("搜索TMDB")
+        self.widget.setFixedWidth(min(550, parent.window().width() - 32))
+        layout = self.viewLayout
+        layout.setSpacing(10)
+        layout.addWidget(styled_label(self.widget, "选择影视条目", size=20, weight=700))
+        layout.addWidget(styled_label(self.widget, "请从搜索结果中选择正确的电影或剧集", size=12,
+                                      light="#526779", dark="#a7b9ca"))
 
-        form = QFormLayout()
-        self.query_edit = LineEdit(self)
+        filter_panel = QWidget(self.widget)
+        filters = QHBoxLayout(filter_panel)
+        filters.setContentsMargins(0, 0, 0, 0)
+        filters.setSpacing(8)
+        self.query_edit = LineEdit(filter_panel)
+        self.query_edit.setPlaceholderText("输入影视名称")
+        self.query_edit.setClearButtonEnabled(True)
         self.query_edit.setText(initial_query)
-        self.year_edit = LineEdit(self)
+        self.query_edit.returnPressed.connect(self._on_search)
+        self.year_edit = LineEdit(filter_panel)
+        self.year_edit.setPlaceholderText("年份")
+        self.year_edit.setFixedWidth(70)
         self.year_edit.setText(initial_year)
-        self.type_combo = ComboBox(self)
+        self.year_edit.returnPressed.connect(self._on_search)
+        self.type_combo = ComboBox(filter_panel)
         self.type_combo.addItems(["全部", "电视剧", "电影"])
-        self.search_btn = PushButton("搜索", self)
+        self.search_btn = PushButton(FluentIcon.SEARCH, "搜索", filter_panel)
         self.search_btn.clicked.connect(self._on_search)
-        row = QHBoxLayout()
-        row.addWidget(self.query_edit, 1)
-        row.addWidget(self.year_edit)
-        row.addWidget(self.type_combo)
-        row.addWidget(self.search_btn)
-        form.addRow("搜索条件", row)
-        layout.addLayout(form)
+        filters.addWidget(self.query_edit, 1)
+        filters.addWidget(self.year_edit)
+        filters.addWidget(self.type_combo)
+        filters.addWidget(self.search_btn)
+        layout.addWidget(filter_panel)
 
-        self.result_list = QListWidget(self)
+        self.result_list = QListWidget(self.widget)
+        self.result_list.setSpacing(3)
+        self.result_list.setAccessibleName("TMDB 匹配结果")
+        themed_style(self.result_list,
+                     "QListWidget { background: transparent; border: 0; outline: 0; }"
+                     " QListWidget::item { border-bottom: 1px solid #e5edf3; border-radius: 6px; }"
+                     " QListWidget::item:hover { background: #edf4f8; }"
+                     " QListWidget::item:selected { background: #ddf3ef; }",
+                     "QListWidget { background: transparent; border: 0; outline: 0; }"
+                     " QListWidget::item { border-bottom: 1px solid #2d3d4d; border-radius: 6px; }"
+                     " QListWidget::item:hover { background: #233444; }"
+                     " QListWidget::item:selected { background: #24464a; }")
         self.result_list.itemDoubleClicked.connect(lambda _: self.accept())
-        layout.addWidget(self.result_list, 1)
+        self.result_stack = QStackedLayout()
+        self.result_stack.addWidget(self.result_list)
+        self.result_status = styled_label(self.widget, "输入片名或 TMDB ID 开始搜索", size=13,
+                                          light="#526779", dark="#a7b9ca")
+        self.result_status.setTextFormat(Qt.PlainText)
+        self.result_status.setWordWrap(True)
+        self.result_status.setAlignment(Qt.AlignCenter)
+        self.result_stack.addWidget(self.result_status)
+        self.result_stack.setCurrentWidget(self.result_status)
+        result_panel = QWidget(self.widget)
+        result_panel.setLayout(self.result_stack)
+        result_panel.setFixedHeight(245)
+        layout.addWidget(result_panel)
 
-        form2 = QFormLayout()
-        self.id_edit = LineEdit(self)
-        self.id_edit.setPlaceholderText("或输入 TMDB ID")
-        self.id_type_combo = ComboBox(self)
+
+        id_panel = QWidget(self.widget)
+        panel_style(id_panel, "tmdbIdPanel",
+                    "background: #f7fafc; border: 1px solid #e5edf3; border-radius: 8px;",
+                    "background: #222f3d; border: 1px solid #344455; border-radius: 8px;")
+        id_layout = QVBoxLayout(id_panel)
+        id_layout.setContentsMargins(12, 10, 12, 12)
+        id_layout.setSpacing(7)
+        id_layout.addWidget(styled_label(id_panel, "手动输入TMDB ID", size=13, weight=600))
+        id_row = QHBoxLayout()
+        id_row.setSpacing(8)
+        self.id_edit = LineEdit(id_panel)
+        self.id_edit.setPlaceholderText("输入数字 ID")
+        self.id_edit.returnPressed.connect(self._on_search_by_id)
+        self.id_type_combo = ComboBox(id_panel)
         self.id_type_combo.addItems(["电视剧", "电影"])
-        self.id_btn = PushButton("按ID查询", self)
+        self.id_btn = PushButton("搜索", id_panel)
         self.id_btn.clicked.connect(self._on_search_by_id)
-        row2 = QHBoxLayout()
-        row2.addWidget(self.id_edit, 1)
-        row2.addWidget(self.id_type_combo)
-        row2.addWidget(self.id_btn)
-        form2.addRow("TMDB ID", row2)
-        layout.addLayout(form2)
+        id_row.addWidget(self.id_edit, 1)
+        id_row.addWidget(self.id_type_combo)
+        id_row.addWidget(self.id_btn)
+        id_layout.addLayout(id_row)
+        layout.addWidget(id_panel)
 
-        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        self._ok_btn = btns.button(QDialogButtonBox.Ok)
-        btns.accepted.connect(self.accept)
-        btns.rejected.connect(self.reject)
-        layout.addWidget(btns)
+        self._ok_btn = self.yesButton
+        self._ok_btn.setText("确认选择")
+        self._ok_btn.setEnabled(False)
+        self.cancelButton.setText("取消")
+        self.result_list.currentItemChanged.connect(lambda *_: self._sync_accept())
 
     def _selected_type(self):
         return {"电视剧": "tv", "电影": "movie"}.get(self.type_combo.currentText())
 
     def _populate(self, cands):
         self.result_list.clear()
-        for c in cands:
-            label = f"{c.get('title_cn') or c.get('title') or ''} ({c.get('year','')}) [{c.get('media_type','')}]"
-            it = QListWidgetItem(label)
-            it.setData(Qt.UserRole, c)
-            self.result_list.addItem(it)
+        for candidate in cands:
+            title = str(candidate.get("title_cn") or candidate.get("title") or "未命名")
+            original = str(candidate.get("original_title") or "")
+            media = {"movie": "电影", "tv": "电视剧"}.get(candidate.get("media_type"), "未知类型")
+            meta = f"{media}  ·  {candidate.get('year') or '年份未知'}  ·  TMDB {candidate.get('tmdbid') or '—'}"
+            item = QListWidgetItem()
+            item.setData(Qt.AccessibleTextRole, f"{title}，{meta}")
+            item.setData(Qt.UserRole, candidate)
+            item.setToolTip(f"{title}\n{original}\n{meta}" if original and original != title else f"{title}\n{meta}")
+            item.setSizeHint(QSize(0, 61))
+            self.result_list.addItem(item)
+            row = QWidget(self.result_list)
+            row.setAttribute(Qt.WA_TransparentForMouseEvents)
+            box = QVBoxLayout(row)
+            box.setContentsMargins(12, 5, 12, 5)
+            box.setSpacing(2)
+            name = styled_label(row, title, size=14, weight=700)
+            name.setTextFormat(Qt.PlainText)
+            name.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            box.addWidget(name)
+            detail = styled_label(row, f"{meta}   |   {original}" if original and original != title else meta,
+                                  size=12, light="#526779", dark="#a7b9ca")
+            detail.setTextFormat(Qt.PlainText)
+            detail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            box.addWidget(detail)
+            self.result_list.setItemWidget(item, row)
+        self.result_status.setText("没有找到匹配条目，试试其他片名、年份或按 ID 查询。")
+        self.result_stack.setCurrentWidget(self.result_list if cands else self.result_status)
+        self._sync_accept()
+
+    def _sync_accept(self):
+        self._ok_btn.setEnabled(self._lookup is None and self.result_list.currentItem() is not None)
 
     def _set_lookup_busy(self, busy):
-        for button in (self.search_btn, self.id_btn, self._ok_btn):
+        for button in (self.search_btn, self.id_btn):
             button.setEnabled(not busy)
+        self._sync_accept()
 
     def _start_lookup(self, work, apply, error_title):
         if self._lookup is not None:
             return
         future = Future()
         self._lookup = (future, apply, error_title)
+        self.result_list.clear()
+        self.result_status.setText("正在查询 TMDB…")
+        self.result_stack.setCurrentWidget(self.result_status)
         self._set_lookup_busy(True)
 
         def run():
-            # The worker owns no Qt objects; the dialog may close before it finishes.
             try:
                 future.set_result(work())
             except Exception as exc:
@@ -256,7 +428,7 @@ class TMDBManualSearchDialog(QDialog):
         except Exception as exc:
             if self.report_error is not None:
                 self.report_error(exc)
-            QMessageBox.warning(self, error_title, renamer.redact_log(str(exc)))
+            self.result_status.setText(f"{error_title}：{renamer.redact_log(exc)}")
             return
         apply(result)
 
@@ -266,7 +438,7 @@ class TMDBManualSearchDialog(QDialog):
         self._set_lookup_busy(False)
 
     def accept(self):
-        if self._lookup is None:
+        if self._lookup is None and self.get_selected() is not None:
             super().accept()
 
     def _on_search(self):
@@ -307,6 +479,8 @@ class TMDBManualSearchDialog(QDialog):
         return it.data(Qt.UserRole) if it else None
 
 
+# ── UI helpers ────────────────────────────────────────────────────────────────
+
 class ThemedStyle(QObject):
     def __init__(self, widget):
         super().__init__(widget)
@@ -336,22 +510,70 @@ def panel_style(widget, name, light, dark):
     widget.setAttribute(Qt.WA_StyledBackground, True)
     themed_style(widget, *(f"#{name} {{ {style} }}" for style in (light, dark)))
 
+
+def step_badge(parent, number: str, title: str):
+    """A compact step indicator: teal pill with number + bold title beside it."""
+    row = QWidget(parent)
+    layout = QHBoxLayout(row)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(8)
+
+    badge = QLabel(number, row)
+    badge.setFixedSize(24, 24)
+    badge.setAlignment(Qt.AlignCenter)
+    themed_style(
+        badge,
+        "QLabel { background: #008579; color: #fff; font-size: 11px; font-weight: 700;"
+        " border-radius: 12px; }",
+        "QLabel { background: #00a896; color: #fff; font-size: 11px; font-weight: 700;"
+        " border-radius: 12px; }",
+    )
+
+    lbl = styled_label(row, title, size=14, weight=600)
+    layout.addWidget(badge)
+    layout.addWidget(lbl)
+    layout.addStretch()
+    return row
+
+
+def archive_panel(parent, name):
+    """White/dark card with a 3 px teal top-accent border and rounded corners."""
+    panel = QWidget(parent)
+    panel.setObjectName(name)
+    panel.setAttribute(Qt.WA_StyledBackground, True)
+    themed_style(
+        panel,
+        f"#{name} {{ background: #ffffff; border: 1px solid #dce5ed;"
+        f" border-top: 3px solid #008579; border-radius: 12px; }}",
+        f"#{name} {{ background: #1a2532; border: 1px solid #2d3d4d;"
+        f" border-top: 3px solid #00a896; border-radius: 12px; }}",
+    )
+    body = QVBoxLayout(panel)
+    body.setContentsMargins(16, 14, 16, 14)
+    body.setSpacing(10)
+    return panel, body
+
+
 class WorkbenchBanner(QWidget):
     """Compact film-strip masthead drawn at native resolution, with no image dependency."""
 
     def __init__(self, parent, title="影视重命名工作台",
                  subtitle="批量识别电影与剧集，先核对新文件名，再改名归档。"):
         super().__init__(parent)
-        self.setFixedHeight(114)
+        self.setFixedHeight(120)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 14, 24, 14)
-        layout.setSpacing(4)
+        layout.setContentsMargins(28, 16, 28, 16)
+        layout.setSpacing(5)
         layout.addStretch()
-        layout.addWidget(styled_label(self, "P I A N J I A N   /   片鉴", size=11, weight=600,
-                                      light="#7ae1d7", dark="#7ae1d7"))
-        layout.addWidget(styled_label(self, title, size=27, weight=700,
+
+        eyebrow = styled_label(self, "P I A N J I A N   /   片鉴", size=11, weight=700,
+                               light="#7ae1d7", dark="#7ae1d7")
+        # letter-spacing approximation via stylesheet
+        eyebrow.setStyleSheet(eyebrow.styleSheet() + " letter-spacing: 1.5px;")
+        layout.addWidget(eyebrow)
+        layout.addWidget(styled_label(self, title, size=28, weight=800,
                                       light="#f6fbff", dark="#f6fbff"))
-        layout.addWidget(styled_label(self, subtitle,
+        layout.addWidget(styled_label(self, subtitle, size=12,
                                       light="#bacfdc", dark="#bacfdc"))
         layout.addStretch()
 
@@ -359,28 +581,34 @@ class WorkbenchBanner(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         bounds = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+
         gradient = QLinearGradient(0, 0, self.width(), self.height())
-        gradient.setColorAt(0, QColor("#142338"))
-        gradient.setColorAt(0.62, QColor("#122e40"))
-        gradient.setColorAt(1, QColor("#10434b"))
+        gradient.setColorAt(0,    QColor("#0d1e30"))
+        gradient.setColorAt(0.55, QColor("#0f2a3c"))
+        gradient.setColorAt(1,    QColor("#0c3d47"))
         painter.setBrush(gradient)
-        painter.setPen(QColor("#31515e"))
-        painter.drawRoundedRect(bounds, 13, 13)
+        painter.setPen(QPen(QColor("#1e4258"), 1))
+        painter.drawRoundedRect(bounds, 14, 14)
+
         if self.width() < 570:
             return
-        painter.translate(self.width() - 174, 52)
-        painter.rotate(-12)
-        painter.setBrush(QColor(115, 222, 209, 12))
-        painter.setPen(QPen(QColor(128, 229, 214, 75), 1))
-        painter.drawRoundedRect(QRectF(-116, -35, 264, 70), 8, 8)
-        for x in range(-106, 140, 16):
-            for y in (-28, 23):
-                painter.drawRoundedRect(QRectF(x, y, 8, 5), 1.5, 1.5)
-        for x in (-105, -22, 61):
-            painter.drawRoundedRect(QRectF(x, -15, 75, 30), 3, 3)
-        painter.setPen(QPen(QColor("#7ae1d7"), 2))
-        painter.drawLine(0, -4, 31, -4)
-        painter.drawLine(0, 4, 21, 4)
+
+        # decorative film-strip ornament (top-right)
+        painter.save()
+        painter.translate(self.width() - 170, 56)
+        painter.rotate(-10)
+        painter.setBrush(QColor(115, 222, 209, 14))
+        painter.setPen(QPen(QColor(128, 229, 214, 60), 1))
+        painter.drawRoundedRect(QRectF(-116, -38, 268, 76), 9, 9)
+        for x in range(-106, 144, 17):
+            for y in (-31, 25):
+                painter.drawRoundedRect(QRectF(x, y, 9, 6), 2, 2)
+        for x in (-105, -18, 69):
+            painter.drawRoundedRect(QRectF(x, -17, 78, 34), 4, 4)
+        painter.setPen(QPen(QColor("#7ae1d7"), 2.5))
+        painter.drawLine(0, -5, 34, -5)
+        painter.drawLine(0,  5, 22,  5)
+        painter.restore()
 
 
 def page_heading(parent, title, description):
@@ -451,13 +679,18 @@ class MainWindow(FluentWindow):
               "error": InfoBar.error, "info": InfoBar.info}.get(level, InfoBar.info)
         fn(title=title, content=content, parent=target, duration=2500, position=InfoBarPosition.TOP_RIGHT)
 
-    def log(self, msg, level="INFO", *, refresh=True):
+    def log(self, msg, level="INFO", *, refresh=True, details=()):
         path = Path(self.config.get("app_log_path"))
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             with open(path, "a", encoding="utf-8") as f:
                 stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-                f.write(f"[{stamp}] [{level}] {renamer.redact_log(msg)}\n")
+                record = f"[{stamp}] [{level}] {renamer.redact_log(msg)}\n"
+                if details:
+                    record += "  操作明细：\n"
+                    record += "".join(f"    {line}\n" for item in details
+                                      for line in renamer.redact_log(item).splitlines())
+                f.write(record)
         except Exception:
             pass
         if refresh and hasattr(self, "log_page"):
@@ -482,33 +715,28 @@ class LogIssues:
             log(f"{action}：{reason}；{count} 条{detail}", level, refresh=False)
 
 
-class CellPreviewDialog(MessageBoxBase):
-    def __init__(self, parent):
-        self._owner_drag = None
-        super().__init__(parent)
-        self.setDraggable(False)
+class CellPreviewDialog(OwnerModal):
+    pass
 
-    def eventFilter(self, obj, event):
-        if obj is self.windowMask:
-            kind = event.type()
-            owner = self.parentWidget()
-            if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
-                bar = getattr(owner, "titleBar", None)
-                if bar and bar.isVisible() and not owner.isMaximized() and not owner.isFullScreen():
-                    cursor = event.globalPosition().toPoint()
-                    pos = bar.mapFromGlobal(cursor)
-                    if bar.rect().contains(pos) and bar.canDrag(pos) and not isinstance(bar.childAt(pos), QAbstractButton):
-                        self._owner_drag = (cursor, owner.pos())
-                        return True
-            elif kind == QEvent.MouseMove and self._owner_drag is not None:
-                if owner and event.buttons() & Qt.LeftButton:
-                    cursor, origin = self._owner_drag
-                    owner.move(origin + event.globalPosition().toPoint() - cursor)
-                    return True
-                self._owner_drag = None
-            elif kind == QEvent.MouseButtonRelease:
-                self._owner_drag = None
-        return super().eventFilter(obj, event)
+
+class BatchTable(TableWidget):
+    class SelectionDelegate(TableItemDelegate):
+        def initStyleOption(self, option, index):
+            super().initStyleOption(option, index)
+            # Keep keyboard focus in the view without painting native item outlines.
+            option.state &= ~(QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_HasFocus
+                              | QStyle.StateFlag.State_MouseOver)
+
+        def _drawBackground(self, painter, option, index):
+            if index.row() in self.selectedRows:
+                painter.setBrush(QColor("#24464a" if isDarkTheme() else "#e8f5f2"))
+            super()._drawBackground(painter, option, index)
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setItemDelegate(self.SelectionDelegate(self))
+        # QFluentWidgets normally syncs its row cache on mouse release.
+        self.selectionModel().selectionChanged.connect(lambda *_: self.updateSelectedRows())
 
 
 class HomeInterface(QWidget):
@@ -535,104 +763,137 @@ class HomeInterface(QWidget):
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 18, 24, 16)
-        layout.setSpacing(12)
-        layout.addWidget(WorkbenchBanner(self))
+        layout.setContentsMargins(20, 12, 20, 12)
+        layout.setSpacing(8)
+        layout.addWidget(styled_label(self, "影视重命名工作台", size=21, weight=700))
 
-        card = QWidget(self)
-        self._import_card = card
+        self._import_card = QWidget(self)
         self._style_import_card(False)
-        controls = QVBoxLayout(card)
-        controls.setContentsMargins(16, 12, 16, 14)
-        controls.setSpacing(7)
-        controls.addWidget(styled_label(card, "01   导入素材", size=15, weight=600))
-        self.folder_edit = LineEdit(card)
-        self.folder_edit.setText("")
-        self.folder_edit.setPlaceholderText("拖入视频或文件夹，也可以从右侧选择")
-        browse_btn = PushButton(FluentIcon.FOLDER, "选择文件夹", card)
+        tb_row = QHBoxLayout(self._import_card)
+        tb_row.setContentsMargins(12, 7, 12, 7)
+        tb_row.addWidget(styled_label(self._import_card, "素材", size=12, weight=600))
+        tb_row.setSpacing(8)
+        toolbar = self._import_card
+        self.folder_edit = LineEdit(toolbar)
+        self.folder_edit.setPlaceholderText("拖入视频或文件夹，或在这里输入路径")
+        tb_row.addWidget(self.folder_edit, 1)
+        browse_btn = PushButton(FluentIcon.FOLDER, "选择文件夹", toolbar)
         browse_btn.clicked.connect(self._on_select_folder)
-        files_btn = PushButton(FluentIcon.DOCUMENT, "选择文件", card)
+        files_btn = PushButton(FluentIcon.DOCUMENT, "选择文件", toolbar)
         files_btn.clicked.connect(self._on_select_files)
-        row1 = QHBoxLayout()
-        row1.addWidget(self.folder_edit, 1)
-        row1.addWidget(browse_btn)
-        row1.addWidget(files_btn)
-        controls.addLayout(row1)
-
-        self.name_edit = LineEdit(card)
-        self.name_edit.setPlaceholderText("影视名称")
-        self.year_edit = LineEdit(card)
-        self.year_edit.setPlaceholderText("年份")
-        self.year_edit.setFixedWidth(90)
-        self.season_spin = LineEdit(card)
-        self.season_spin.setPlaceholderText("季数")
-        self.season_spin.setFixedWidth(70)
-        self.offset_spin = LineEdit(card)
-        self.offset_spin.setPlaceholderText("集数偏移")
-        self.offset_spin.setFixedWidth(90)
-        self.suffix_edit = LineEdit(card)
-        self.suffix_edit.setPlaceholderText("发布组")
-        self.suffix_edit.setToolTip("替换原发布组，填 SQFY 或 -SQFY；留空保留原发布组")
-        self.suffix_edit.setText(self.win.config.get("suffix"))
-        self.suffix_edit.editingFinished.connect(self._on_suffix_saved)
-        row2 = QHBoxLayout()
-        row2.addWidget(self.name_edit, 3)
-        row2.addWidget(self.year_edit)
-        row2.addWidget(self.season_spin)
-        row2.addWidget(self.offset_spin)
-        row2.addWidget(self.suffix_edit, 1)
-        self.search_btn = PushButton(FluentIcon.SEARCH, "搜索 TMDB", card)
-        self.batch_btn = PushButton("批量搜索", card)
-        self.search_btn.clicked.connect(self._on_search_tmdb)
-        self.batch_btn.clicked.connect(self._on_batch_search)
-        row2.addWidget(self.search_btn)
-        row2.addWidget(self.batch_btn)
-        controls.addWidget(styled_label(card, "识别修正", size=12, weight=600,
-                                        light="#526779", dark="#a7b9ca"))
-        controls.addLayout(row2)
-        layout.addWidget(card)
-
-
-        results = QWidget(self)
-        panel_style(results, "previewPanel", "background: #fff; border: 1px solid #dce5ed; border-radius: 12px;",
-                    "background: #1a2532; border: 1px solid #2d3d4d; border-radius: 12px;")
-        preview = QVBoxLayout(results)
-        preview.setContentsMargins(14, 12, 14, 10)
-        preview.setSpacing(8)
-        toolbar = QHBoxLayout()
-        toolbar.setSpacing(8)
-        toolbar.addWidget(styled_label(results, "02   归档预览", size=15, weight=600))
-        self.row_count = styled_label(results, "0 个文件", size=11, weight=600,
-                                      light="#00756b", dark="#81ddd0")
-        toolbar.addWidget(self.row_count)
-        toolbar.addStretch()
-        self.preview_btn = PushButton(FluentIcon.VIEW, "预览", results)
+        self.refresh_btn = PushButton(FluentIcon.SYNC, "刷新", toolbar)
+        self.refresh_btn.clicked.connect(self._refresh_batch)
+        self.preview_btn = PushButton(FluentIcon.VIEW, "预览", toolbar)
         self.preview_btn.setToolTip("重新计算新文件名，不改动文件")
         self.preview_btn.clicked.connect(self._on_preview)
-        self.refresh_btn = PushButton(FluentIcon.SYNC, "刷新", results)
-        self.refresh_btn.clicked.connect(self._refresh_batch)
-        toolbar.addWidget(self.preview_btn)
-        toolbar.addWidget(self.refresh_btn)
-        preview.addLayout(toolbar)
+        self.apply_btn = PrimaryPushButton(FluentIcon.EDIT, "执行重命名", toolbar)
+        self.apply_btn.setMinimumWidth(120)
+        self.apply_btn.clicked.connect(self._on_apply)
+        self.undo_btn = PushButton(FluentIcon.RETURN, "撤销", toolbar)
+        self.undo_btn.clicked.connect(self._on_undo)
+        self.cancel_btn = PushButton("取消", toolbar)
+        self.cancel_btn.hide()
+        self.cancel_btn.clicked.connect(lambda: self._cancel_batch(user=True))
 
-        self.progress = QProgressBar(results)
+        for btn in (browse_btn, files_btn):
+            tb_row.addWidget(btn)
+        layout.addWidget(self._import_card)
+
+        fields_card = QWidget(self)
+        panel_style(fields_card, "workbenchFields",
+                    "background: #fff; border: 1px solid #dce5ed; border-radius: 12px;",
+                    "background: #1a2532; border: 1px solid #2d3d4d; border-radius: 12px;")
+        fc_layout = QHBoxLayout(fields_card)
+        fc_layout.setContentsMargins(14, 10, 14, 12)
+        fc_layout.setSpacing(8)
+        fc_layout.setAlignment(Qt.AlignBottom)
+
+        self.name_edit = LineEdit(fields_card)
+        self.name_edit.setPlaceholderText("自动识别，可手动修正")
+        self.year_edit = LineEdit(fields_card)
+        self.year_edit.setPlaceholderText("2024")
+        self.year_edit.setFixedWidth(66)
+        self.season_spin = LineEdit(fields_card)
+        self.season_spin.setPlaceholderText("0")
+        self.season_spin.setFixedWidth(62)
+        self.offset_spin = LineEdit(fields_card)
+        self.offset_spin.setPlaceholderText("0")
+        self.offset_spin.setFixedWidth(76)
+        self.suffix_edit = LineEdit(fields_card)
+        self.suffix_edit.setPlaceholderText("-SQFY")
+        self.suffix_edit.setToolTip("替换原发布组；留空保留原发布组")
+        self.suffix_edit.setText(self.win.config.get("suffix"))
+        self.suffix_edit.editingFinished.connect(self._on_suffix_saved)
+        self.search_btn = PushButton(FluentIcon.SEARCH, "搜索TMDB", fields_card)
+        self.search_btn.setMinimumWidth(102)
+        self.batch_btn = PushButton("批量搜索", fields_card)
+        self.batch_btn.setFixedWidth(80)
+        self.search_btn.clicked.connect(self._on_search_tmdb)
+        self.batch_btn.clicked.connect(self._on_batch_search)
+
+        for label, field, stretch in (("影视名称", self.name_edit, 3), ("年份", self.year_edit, 0),
+                                      ("季数", self.season_spin, 0), ("集数偏移", self.offset_spin, 0),
+                                      ("发布组", self.suffix_edit, 1)):
+            column = QVBoxLayout()
+            column.setSpacing(5)
+            caption = styled_label(fields_card, label, size=11, weight=600,
+                                   light="#506779", dark="#a7b9ca")
+            caption.setBuddy(field)
+            column.addWidget(caption)
+            column.addWidget(field)
+            fc_layout.addLayout(column, stretch)
+        fc_layout.addWidget(self.search_btn, 0, Qt.AlignBottom)
+        fc_layout.addWidget(self.batch_btn, 0, Qt.AlignBottom)
+        layout.addWidget(fields_card)
+
+        results = QWidget(self)
+        panel_style(results, "workbenchResults",
+                    "background: #fff; border: 1px solid #dce5ed; border-radius: 12px;",
+                    "background: #1a2532; border: 1px solid #2d3d4d; border-radius: 12px;")
+        preview_layout = QVBoxLayout(results)
+        preview_layout.setContentsMargins(10, 8, 10, 8)
+        preview_layout.setSpacing(6)
+        preview_tools = QHBoxLayout()
+        preview_tools.addWidget(styled_label(results, "归档预览", size=17, weight=700))
+        self.row_count = styled_label(results, "0 个文件", size=11, weight=600,
+                                      light="#00756b", dark="#81ddd0")
+        preview_tools.addWidget(self.row_count)
+        preview_tools.addStretch()
+        preview_tools.addWidget(self.refresh_btn)
+        preview_tools.addWidget(self.preview_btn)
+        preview_layout.addLayout(preview_tools)
+
+        self.progress = QProgressBar(self)
         self.progress.setTextVisible(False)
-        self.progress.setFixedHeight(4)
+        self.progress.setFixedHeight(3)
+        themed_style(self.progress,
+                     "QProgressBar { background: #e3ecf2; border: 0; border-radius: 1px; }"
+                     " QProgressBar::chunk { background: #008579; border-radius: 1px; }",
+                     "QProgressBar { background: #22303e; border: 0; border-radius: 1px; }"
+                     " QProgressBar::chunk { background: #00a896; border-radius: 1px; }")
         self.progress.hide()
-        preview.addWidget(self.progress)
+        preview_layout.addWidget(self.progress)
 
-        self.table = TableWidget(results)
+        # ── 表格 ───────────────────────────────────────────────────
+        self.table = BatchTable(self)
         self.table.setColumnCount(7)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
-        self.table.verticalHeader().setDefaultSectionSize(42)
+        self.table.verticalHeader().setDefaultSectionSize(38)
         self.table.setHorizontalHeaderLabels(["原文件名", "集数", "来源", "视频编码", "音频", "新文件名", "改名进度"])
         header = self.table.horizontalHeader()
         header.setFixedHeight(35)
-        header.setMinimumSectionSize(54)
+        themed_style(self.table.verticalHeader(),
+                     "QHeaderView, QHeaderView::section { background: #f4f7f9; color: #526779; border: 0; }",
+                     "QHeaderView, QHeaderView::section { background: #1e2b39; color: #a7b9ca; border: 0; }")
+        header.setMinimumSectionSize(50)
         themed_style(header,
-                            "QHeaderView::section { background: #eef3f7; color: #41586a; border: 0; font-weight: 600; }",
-                            "QHeaderView::section { background: #253445; color: #bfcedc; border: 0; font-weight: 600; }")
+                     "QHeaderView::section { background: #f4f7f9; color: #6b7f8e; border: 0;"
+                     " border-bottom: 1px solid #dde4ea; font-size: 12px; font-weight: 600;"
+                     " padding-left: 8px; }",
+                     "QHeaderView::section { background: #1e2b39; color: #8fa0b0; border: 0;"
+                     " border-bottom: 1px solid #2d3d4d; font-size: 12px; font-weight: 600;"
+                     " padding-left: 8px; }")
         header.setSectionResizeMode(0, QHeaderView.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
@@ -645,23 +906,34 @@ class HomeInterface(QWidget):
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
         self.table.cellDoubleClicked.connect(self._preview_single_video)
+        themed_style(self.table,
+                     "QTableView { background: #ffffff; border: 1px solid #e0e6ec; outline: 0;"
+                     " border-radius: 8px; alternate-background-color: #f4f7fa; selection-background-color: transparent; }"
+                     " QTableView::item { padding-left: 8px; border: 0; }",
+                     "QTableView { background: #151e28; border: 1px solid #2d3d4d; outline: 0;"
+                     " border-radius: 8px; alternate-background-color: #1b2735; selection-background-color: transparent; }"
+                     " QTableView::item { padding-left: 8px; border: 0; }"
+                     " QTableCornerButton::section { background: #1e2b39; border: 0; }")
 
-        body = QStackedLayout()
-        preview.addLayout(body, 1)
+        # stacked: table + empty state
+        stack_widget = QWidget(self)
+        body = QStackedLayout(stack_widget)
         body.addWidget(self.table)
-        empty = QWidget(results)
+
+        empty = QWidget(self)
         empty_layout = QVBoxLayout(empty)
-        empty_layout.setSpacing(5)
+        empty_layout.setSpacing(6)
         empty_layout.addStretch()
-        marker = styled_label(empty, "▷", size=23, weight=600, light="#00786d", dark="#83e0d3")
+        marker = styled_label(empty, "▷", size=22, weight=600, light="#00786d", dark="#83e0d3")
         marker.setFixedSize(40, 40)
         marker.setAlignment(Qt.AlignCenter)
-        panel_style(marker, "emptyMarker", "font-size: 23px; color: #00786d; background: #e5f5f2; border-radius: 11px;",
-                    "font-size: 23px; color: #83e0d3; background: #223f45; border-radius: 11px;")
+        panel_style(marker, "emptyMarker",
+                    "font-size: 22px; color: #00786d; background: #e5f5f2; border-radius: 11px;",
+                    "font-size: 22px; color: #83e0d3; background: #223f45; border-radius: 11px;")
         empty_layout.addWidget(marker, 0, Qt.AlignHCenter)
-        empty_layout.addWidget(styled_label(empty, "暂无预览文件", size=16, weight=600), 0, Qt.AlignHCenter)
-        empty_layout.addWidget(styled_label(empty, "拖入视频或文件夹，或使用上方按钮选择素材。",
-                                            size=12, light="#526779", dark="#a7b9ca"), 0, Qt.AlignHCenter)
+        empty_layout.addWidget(styled_label(empty, "暂无文件", size=15, weight=600), 0, Qt.AlignHCenter)
+        empty_layout.addWidget(styled_label(empty, "拖入视频或文件夹，或使用上方按钮选择。",
+                                            size=12, light="#6b7f8e", dark="#8fa0b0"), 0, Qt.AlignHCenter)
         empty_layout.addStretch()
         body.addWidget(empty)
 
@@ -673,40 +945,40 @@ class HomeInterface(QWidget):
         self.table.model().rowsInserted.connect(sync_preview)
         self.table.model().rowsRemoved.connect(sync_preview)
         sync_preview()
-        preview.addWidget(styled_label(results, "双击查看完整内容  ·  右键编辑单条记录", size=11,
-                                       light="#526779", dark="#a7b9ca"))
+
+        preview_layout.addWidget(stack_widget, 1)
+        preview_layout.addWidget(styled_label(results, "双击查看完整内容 · 右键编辑或调整集数",
+                                             size=11, light="#506779", dark="#a7b9ca"))
         layout.addWidget(results, 1)
 
-        footer = QHBoxLayout()
-        footer.setSpacing(8)
-        footer.addWidget(styled_label(self, "03   执行归档", size=14, weight=600))
-        self.status_label = CaptionLabel("就绪", self)
-        self.status_label.setMinimumWidth(0)
-        # Long filenames from the background worker must not resize the window.
-        self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        status_bar = QWidget(self)
+        panel_style(status_bar, "workbenchStatus",
+                    "background: #e7eef4; border: 1px solid #dce5ed; border-radius: 10px;",
+                    "background: #1b2937; border: 1px solid #2d3d4d; border-radius: 10px;")
+        sb_row = QHBoxLayout(status_bar)
+        sb_row.setContentsMargins(12, 7, 10, 7)
+        sb_row.setSpacing(8)
+        sb_row.addWidget(styled_label(status_bar, "状态", size=12, weight=600))
+        self.status_label = styled_label(status_bar, "就绪", size=12, light="#456074", dark="#a7b9ca")
+        self.status_label.setTextFormat(Qt.PlainText)
         self.status_label.setWordWrap(True)
-        self.status_label.setFixedHeight(36)
-        footer.addWidget(self.status_label, 1)
-        self.cancel_btn = PushButton("取消后台任务", self)
+        self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        sb_row.addWidget(self.status_label, 1)
+        sb_row.addWidget(self.cancel_btn)
         self.cancel_btn.hide()
-        self.cancel_btn.clicked.connect(lambda: self._cancel_batch(user=True))
-        footer.addWidget(self.cancel_btn)
-        self.undo_btn = PushButton("撤销", self)
-        self.undo_btn.clicked.connect(self._on_undo)
-        footer.addWidget(self.undo_btn)
-        self.apply_btn = PrimaryPushButton("改名并归档", self)
-        self.apply_btn.setMinimumWidth(124)
-        self.apply_btn.clicked.connect(self._on_apply)
-        footer.addWidget(self.apply_btn)
-        layout.addLayout(footer)
+        sb_row.addWidget(self.undo_btn)
+        self.apply_btn.setText("改名并归档")
+        sb_row.addWidget(self.apply_btn)
+        layout.addWidget(status_bar)
+
         self.setAcceptDrops(True)
 
     def _style_import_card(self, dragging):
         panel_style(self._import_card, "importPanel",
-                    "background: #e9f8f5; border: 1px dashed #008579; border-radius: 12px;" if dragging else
-                    "background: #fff; border: 1px solid #dce5ed; border-radius: 12px;",
-                    "background: #203c42; border: 1px dashed #61cabd; border-radius: 12px;" if dragging else
-                    "background: #1a2532; border: 1px solid #2d3d4d; border-radius: 12px;")
+                    "background: #e9f8f5; border: 1px dashed #008579; border-radius: 8px;" if dragging else
+                    "background: #ffffff; border: 1px solid #e0e6ec; border-radius: 8px;",
+                    "background: #203c42; border: 1px dashed #61cabd; border-radius: 8px;" if dragging else
+                    "background: #1a2532; border: 1px solid #2d3d4d; border-radius: 8px;")
 
         cfg = self.win.config
         if cfg.get("proxy_enabled"):
@@ -866,7 +1138,6 @@ class HomeInterface(QWidget):
         opts = dict(token=self._token(), engine=cfg.get("analyze_engine") or "ffprobe",
                     mediainfo_path=cfg.get("mediainfo_path") or None,
                     ffprobe_path=cfg.get("ffprobe_path") or None, files=files or None)
-
         started = time.perf_counter()
 
         def finish(plan):
@@ -874,8 +1145,9 @@ class HomeInterface(QWidget):
                 self._preview_source = key
                 self._finish_preview(plan, started=started)
 
-        self._start_batch(lambda cancel, progress: renamer.plan_renames(*args, **opts, canceled=cancel, progress=progress),
-                          finish, "扫描预览")
+        self._start_batch(
+            lambda cancel, progress: renamer.plan_renames(*args, **opts, canceled=cancel, progress=progress),
+            finish, "扫描预览")
         self.status_label.setText("正在扫描并搜索 TMDB…")
 
     def _finish_preview(self, plan, *, started=None):
@@ -911,8 +1183,17 @@ class HomeInterface(QWidget):
             if reason := item.get("naming_error") or conflicts.get(row):
                 issues.add("WARNING", reason, source)
         issues.write(self.win.log, "预览")
+        rows = []
+        for index, item in enumerate(self.plan):
+            reason = item.get("error") or item.get("naming_error") or conflicts.get(index)
+            if reason:
+                rows.append(f"需处理：{item['old']}；{reason}")
+            else:
+                rows.append(f"待改名：{item['old']} → {item['new']}")
+                rows.extend(f"联动字幕：{sub['old']} → {sub['new']}" for sub in item.get("subs", ()))
         self.win.log(f"预览完成：共 {len(self.plan)} 个文件，可执行 {ok}，需处理 {len(self.plan) - ok}，"
-                     f"TMDB 未确定 {unmatched}，耗时 {time.perf_counter() - started:.2f} 秒")
+                     f"TMDB 未确定 {unmatched}，耗时 {time.perf_counter() - started:.2f} 秒",
+                     details=rows)
 
     def _apply_overrides(self):
         name = self.name_edit.text().strip()
@@ -941,12 +1222,20 @@ class HomeInterface(QWidget):
         self.table.setRowCount(0)
         self.table.setRowCount(len(plan))
         conflicts = renamer.batch_conflicts(plan)
+        # status colour tokens (light / dark)
+        STATUS_COLORS = {
+            "已改名":   ("#d1f4ee", "#1a3d36"),
+            "待改名":   (None,      None),
+            "命名冲突": ("#fff3e0", "#3a2a10"),
+            "预览失败": ("#fdecea", "#3a1a1a"),
+        }
         for row, item in enumerate(plan):
             if "error" in item:
                 self.table.setItem(row, 0, QTableWidgetItem(Path(item["old"]).name))
                 self.table.setItem(row, 5, QTableWidgetItem(""))
                 status = QTableWidgetItem("预览失败")
                 status.setToolTip(renamer.redact_log(item["error"]))
+                status.setForeground(QColor("#c0392b" if not isDarkTheme() else "#ff9da8"))
                 self.table.setItem(row, 6, status)
                 continue
             parsed = item.get("parsed", {})
@@ -976,6 +1265,14 @@ class HomeInterface(QWidget):
             label = outcome.get("state") or ("预览失败" if error else "命名冲突" if reason else "待改名")
             status = QTableWidgetItem(label)
             status.setToolTip(renamer.redact_log(outcome.get("detail") or reason or label))
+            # colour-code the status cell
+            dark = isDarkTheme()
+            if label.startswith("已改名"):
+                status.setForeground(QColor("#007a68" if not dark else "#79e0ce"))
+            elif label == "命名冲突":
+                status.setForeground(QColor("#9a5800" if not dark else "#ffc87d"))
+            elif label == "预览失败":
+                status.setForeground(QColor("#c0392b" if not dark else "#ff9da8"))
             self.table.setItem(row, 6, status)
 
     def _control_values(self):
@@ -1003,25 +1300,26 @@ class HomeInterface(QWidget):
             parents = {Path(file).absolute().parent for file in self.selected_files}
             if len(parents) == 1:
                 folder = str(next(iter(parents)))
-        # History stores original and destination paths. A live selection is
-        # only a fallback for locating a file that was moved after renaming.
         search_folder = folder if folder and Path(folder).is_dir() else None
         self._run_file_action("撤销", renamer.undo, self.win.config.get("log_path"), folder=search_folder)
 
     def _run_file_action(self, action, callback, *args, **kwargs):
         issues = LogIssues()
         batch = ""
+        rows = []
 
         def collect(level, message):
             nonlocal batch
             if match := re.match(r"^(\[[^\]]+\]) (.*)$", message, re.DOTALL):
                 batch, message = match.groups()
+            if re.match(rf"^{re.escape(action)}结束：", message):
+                return
+            if level != "INFO" or message.endswith("；成功"):
+                rows.append(message)
             if level == "INFO":
                 if message.startswith("保存失败回退"):
                     self.win.log(message, refresh=False)
                 return
-            if re.match(rf"^{re.escape(action)}结束：成功 \d+，跳过 \d+，失败 \d+，耗时 ", message):
-                return  # The GUI emits one summary below, including for an empty undo queue.
             subject, sep, reason = message.partition("；")
             if sep:
                 if reason == "跳过：文件名未变":
@@ -1055,7 +1353,7 @@ class HomeInterface(QWidget):
             issues.write(self.win.log, label())
             duration = counts.get("elapsed", time.perf_counter() - started)
             self.win.log(f"{label()}结束：成功 {changed}，跳过 {skipped}，失败 {failed}，耗时 {duration:.2f} 秒",
-                         refresh=False)
+                         refresh=False, details=rows)
         finally:
             self.win.history.refresh()
             self.win.log_page.refresh()
@@ -1063,43 +1361,6 @@ class HomeInterface(QWidget):
     @staticmethod
     def _path_key(value):
         return os.path.normcase(os.path.abspath(value)) if value else None
-
-    def _on_organize(self):
-        folder = self.folder_edit.text().strip()
-        if not folder or not Path(folder).is_dir():
-            self.win.notify("warning", "提示", "请先选择文件夹", self)
-            return
-        lang = self.win.config.get("folder_language") or "CN"
-        count = 0
-        for item in self.plan:
-            if "error" in item or "parsed" not in item:
-                continue
-            parsed = item.get("parsed", {})
-            ptype = parsed.get("type")
-            old_path = Path(item["old"])
-            if ptype in ("tv", "episode") and parsed.get("season") is not None:
-                target_dir = Path(folder) / f"Season {int(parsed['season'])}"
-            elif ptype == "movie":
-                title = item.get("title_en") if lang == "EN" else item.get("title_cn")
-                title = title or item.get("title_cn") or parsed.get("title") or old_path.stem
-                year = parsed.get("year") or ""
-                folder_name = f"{title} ({year})" if year else str(title)
-                tmdbid = item.get("tmdbid")
-                if tmdbid:
-                    folder_name += f" {{tmdb-{tmdbid}}}"
-                target_dir = Path(folder) / folder_name
-            else:
-                continue
-            target_dir.mkdir(exist_ok=True)
-            try:
-                shutil.move(str(old_path), str(target_dir / old_path.name))
-                count += 1
-                for s in item.get("subs", []):
-                    shutil.move(s["old"], str(target_dir / Path(s["old"]).name))
-            except Exception as e:
-                self.win.log_error(e)
-        self.win.log(f"整理文件夹：移动 {count} 个文件")
-        self.win.notify("success", "归档完成", f"已移动 {count} 个文件", self)
 
     def _smart_prefill(self, items=None):
         rows = [self._recognition_fields(item) for item in (self.plan if items is None else items)
@@ -1261,8 +1522,7 @@ class HomeInterface(QWidget):
         media_type = renamer.classify_media(targets[0].get("parsed", {}), targets[0]["old"])
         if media_type in ("tv", "movie"):
             dlg.type_combo.setCurrentText("电视剧" if media_type == "tv" else "电影")
-        if title:
-            dlg._on_search()
+        dlg._on_search()  # Start the background lookup before opening the results dialog.
         if dlg.exec():
             pick = dlg.get_selected()
             if pick:
@@ -1329,17 +1589,13 @@ class HomeInterface(QWidget):
             if changed:
                 self._finish_search_preview(changed, clean)
             issues = LogIssues()
-            for title, error in errors:
-                issues.add("ERROR", error, title)
-            issues.write(self.win.log, "批量搜索 TMDB")
-            failed_titles = {title for title, _ in errors}
-            failed = sum(parsed.get("title") in failed_titles for _, parsed in rows)
-            self.win.log(f"批量搜索 TMDB 完成：命中 {len(changed)}，未命中 {len(rows) - len(changed) - failed}，查询失败影响 {failed} 个文件")
-            self.status_label.setText(f"批量搜索完成：更新 {len(changed)} 个文件，{len(errors)} 个查询失败")
+            for title, msg in errors:
+                issues.add("ERROR", f"TMDB 搜索失败：{msg}", title)
+            issues.write(self.win.log, "批量搜索")
+            self.win.notify("success" if not errors else "warning", "批量搜索完成",
+                            f"匹配 {len(picks)} 个，失败 {len(errors)} 个", self)
 
-        self._start_batch(work, finish, "批量搜索 TMDB")
-        self.status_label.setText("正在批量搜索 TMDB…")
-
+        self._start_batch(work, finish, "批量搜索")
 
     def _show_context_menu(self, pos):
         rows = self._selected_rows()
@@ -1403,7 +1659,7 @@ class HomeInterface(QWidget):
             dialog.accept()
 
         buttons.accepted.connect(confirm)
-        dialog.exec()
+        exec_owned_dialog(dialog, self)
 
     def _search_single_video(self, row):
         if row < 0 or row >= len(self.plan):
@@ -1430,7 +1686,7 @@ class HomeInterface(QWidget):
             self.win.notify("warning", "未找到", "未找到匹配的剧集", self)
             return
         dlg = TMDBSelectionDialog(cands, self)
-        if dlg.exec():
+        if exec_owned_dialog(dlg, self):
             pick = dlg.get_selected()
             if pick:
                 clean = self._preview_controls == self._control_values()
@@ -1568,70 +1824,126 @@ class SettingsInterface(QWidget):
         layout.setContentsMargins(24, 20, 24, 16)
         layout.setSpacing(12)
 
-        heading = page_heading(self, "设置", "命名模板、媒体分析和 TMDB 连接")
-        layout.addWidget(heading)
+        layout.addWidget(page_heading(self, "设置", "调整命名模板、媒体识别和应用外观"))
         scroll = ScrollArea(self)
         content = QWidget()
         sections = QVBoxLayout(content)
-        sections.setContentsMargins(0, 0, 12, 0)
-        sections.setSpacing(12)
+        sections.setContentsMargins(0, 0, 10, 2)
+        sections.setSpacing(10)
+        cards = {}
 
-        def section(title):
-            card = CardWidget(content)
-            form = QFormLayout(card)
-            form.setContentsMargins(16, 14, 16, 14)
-            form.setSpacing(9)
+        def section(title, icon, subtitle):
+            outer = QWidget(content)
+            panel_style(outer, f"settingsSection{len(cards)}",
+                        "background: #fff; border: 1px solid #dce5ed; border-radius: 10px;",
+                        "background: #1a2532; border: 1px solid #2d3d4d; border-radius: 10px;")
+            cards[title] = outer
+            card = QVBoxLayout(outer)
+            card.setContentsMargins(16, 12, 16, 14)
+            card.setSpacing(12)
+            header = QHBoxLayout()
+            header.setSpacing(10)
+            tile = QWidget(outer)
+            tile.setFixedSize(34, 34)
+            panel_style(tile, "settingsSectionIcon", "background: #e5f4f2; border-radius: 8px;",
+                        "background: #234049; border-radius: 8px;")
+            tile_layout = QHBoxLayout(tile)
+            tile_layout.setContentsMargins(0, 0, 0, 0)
+            glyph = IconWidget(icon, tile)
+            glyph.setFixedSize(17, 17)
+            tile_layout.addWidget(glyph, 0, Qt.AlignCenter)
+            header.addWidget(tile, 0, Qt.AlignVCenter)
+            labels = QVBoxLayout()
+            labels.setSpacing(2)
+            labels.addWidget(styled_label(outer, title, size=15, weight=700))
+            detail = styled_label(outer, subtitle, size=12, light="#526779", dark="#a7b9ca")
+            detail.setWordWrap(True)
+            labels.addWidget(detail)
+            header.addLayout(labels, 1)
+            card.addLayout(header)
+
+            form = QFormLayout()
             form.setRowWrapPolicy(QFormLayout.WrapLongRows)
             form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-            form.addRow(StrongBodyLabel(title, card))
-            sections.addWidget(card)
+            form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            form.setHorizontalSpacing(14)
+            form.setVerticalSpacing(8)
+            card.addLayout(form)
             return form
 
-        form = section("TMDB 与网络")
-
+        # ── TMDB 与网络 ───────────────────────────────────────────────────────
+        form = section("TMDB 与网络", FluentIcon.GLOBE, "配置在线匹配、代理和查询缓存")
         self.key_edit = PasswordLineEdit(content)
         self.key_edit.setText(self.win.config.get("tmdb_api_key"))
-        self.key_edit.setPlaceholderText("TMDB v3 API Key")
+        self.key_edit.setPlaceholderText("TMDB API Key")
         self.lang_combo = ComboBox(content)
         self.lang_combo.addItems(["zh-CN", "zh-TW", "en-US"])
         self.lang_combo.setCurrentText(self.win.config.get("tmdb_language"))
-        form.addRow("TMDB API Key", self.key_edit)
-        form.addRow("TMDB语言", self.lang_combo)
+        form.addRow("API Key", self.key_edit)
+        form.addRow("搜索语言", self.lang_combo)
 
+        # proxy sub-group
+        proxy_group = QWidget(content)
+        panel_style(proxy_group, "settingsProxy",
+                    "background: #f6f9fb; border: 1px solid #e3eaf0; border-radius: 8px;",
+                    "background: #1e2d3d; border: 1px solid #2d3d4d; border-radius: 8px;")
+        pg_layout = QFormLayout(proxy_group)
+        pg_layout.setContentsMargins(12, 10, 12, 10)
+        pg_layout.setSpacing(8)
+        pg_layout.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.proxy_switch = SwitchButton(content)
         self.proxy_switch.setChecked(self.win.config.get("proxy_enabled"))
         self.proxy_host = LineEdit(content)
         self.proxy_host.setText(self.win.config.get("proxy_host"))
-        form.addRow("启用代理", self.proxy_switch)
-        form.addRow("代理地址 host:port", self.proxy_host)
+        pg_layout.addRow("启用代理", self.proxy_switch)
+        pg_layout.addRow("代理地址", self.proxy_host)
+        form.addRow("网络代理", proxy_group)
 
+        # cache sub-group
+        cache_group = QWidget(content)
+        panel_style(cache_group, "settingsCache",
+                    "background: #f6f9fb; border: 1px solid #e3eaf0; border-radius: 8px;",
+                    "background: #1e2d3d; border: 1px solid #2d3d4d; border-radius: 8px;")
+        cg_layout = QFormLayout(cache_group)
+        cg_layout.setContentsMargins(12, 10, 12, 10)
+        cg_layout.setSpacing(8)
+        cg_layout.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.cache_switch = SwitchButton(content)
         self.cache_switch.setChecked(self.win.config.get("enable_tmdb_cache"))
         self.cache_hours = LineEdit(content)
         self.cache_hours.setText(str(self.win.config.get("tmdb_cache_hours")))
-        form.addRow("启用TMDB缓存", self.cache_switch)
-        form.addRow("缓存小时数", self.cache_hours)
+        self.cache_hours.setPlaceholderText("小时数（如 72）")
+        self.cache_hours.setFixedWidth(100)
+        cg_layout.addRow("启用缓存", self.cache_switch)
+        cg_layout.addRow("有效时长", self.cache_hours)
+        form.addRow("TMDB 缓存", cache_group)
 
-        form = section("媒体分析")
+        # ── 媒体分析 ──────────────────────────────────────────────────────────
+        form = section("媒体分析", FluentIcon.MEDIA, "选择读取视频和音轨信息的分析引擎")
         self.engine_combo = ComboBox(content)
         self.engine_combo.addItems(["ffprobe", "mediainfo"])
         self.engine_combo.setCurrentText(self.win.config.get("analyze_engine"))
         form.addRow("分析引擎", self.engine_combo)
         self.ffprobe_path, self.ffprobe_browse = self._add_engine_path(
-            form, content, "ffprobe 路径", "ffprobe_path", "留空从系统 PATH 查找", "程序 (*.exe)")
+            form, content, "ffprobe 路径", "ffprobe_path", "留空从 PATH 自动查找", "程序 (*.exe)")
         self.mediainfo_path, self.mediainfo_browse = self._add_engine_path(
-            form, content, "MediaInfo 路径", "mediainfo_path", "留空使用默认库；可选 CLI 或 DLL", "MediaInfo (*.exe *.dll)")
+            form, content, "MediaInfo 路径", "mediainfo_path", "留空使用内置库，可指定 CLI 或 DLL", "MediaInfo (*.exe *.dll)")
 
-        form = section("命名与整理")
+        # ── 命名与整理 ────────────────────────────────────────────────────────
+        form = section("命名与整理", FluentIcon.FOLDER, "设置归档文件夹默认使用的片名语言")
         self.folder_lang_combo = ComboBox(content)
         self.folder_lang_combo.addItems(["CN", "EN"])
         self.folder_lang_combo.setCurrentText(self.win.config.get("folder_language"))
-        form.addRow("文件夹默认片名语言", self.folder_lang_combo)
+        form.addRow("文件夹片名语言", self.folder_lang_combo)
+
         self.naming_editors = {}
         self.naming_previews = {}
         self.naming_reset_buttons = {}
-        for kind, label in (("movie", "电影命名"), ("tv", "电视剧命名")):
-            form = section(label)
+        for kind, label, icon, subtitle in (
+            ("movie", "电影命名", FluentIcon.MOVIE, "设置电影文件夹和文件名的格式"),
+            ("tv", "电视剧命名", FluentIcon.VIDEO, "设置剧集文件名、归档文件夹和季目录"),
+        ):
+            form = section(label, icon, subtitle)
             file_edit, folder_edit = LineEdit(content), LineEdit(content)
             cfg = self.win.config
             file_edit.setText(cfg.get(f"{kind}_file_template") or cfg.get("template"))
@@ -1646,15 +1958,19 @@ class SettingsInterface(QWidget):
                 self.season_template_edit = LineEdit(content)
                 self.season_template_edit.setText(cfg.get("season_template") or renamer.DEFAULT_SEASON_TEMPLATE)
                 self.season_tags = self._add_template_row(form, "季目录模板", self.season_template_edit, ("season", "season:02d"))
-            reset = PushButton("恢复默认", content)
-            reset.setToolTip("恢复本区内置模板；保存设置后生效")
+            reset = PushButton(FluentIcon.RETURN, "恢复默认模板", content)
+            reset.setToolTip("恢复本区内置模板；保存后生效")
             reset.clicked.connect(lambda _, value=kind: self._reset_naming_template(value))
             self.naming_reset_buttons[kind] = reset
+
+            preview_lbl = self._add_naming_preview(form, content, "路径预览")
+            self.naming_previews[kind] = preview_lbl
+
             actions = QHBoxLayout()
             actions.addWidget(reset)
             actions.addStretch(1)
             form.addRow(actions)
-            self.naming_previews[kind] = self._add_naming_preview(form, content, "归档路径预览")
+
         for file_edit, folder_edit, *_ in self.naming_editors.values():
             file_edit.textChanged.connect(self._update_naming_previews)
             folder_edit.textChanged.connect(self._update_naming_previews)
@@ -1662,32 +1978,37 @@ class SettingsInterface(QWidget):
         self.folder_lang_combo.currentTextChanged.connect(self._update_naming_previews)
         self._update_naming_previews()
 
-        form = section("外观")
+        # ── 外观 ──────────────────────────────────────────────────────────────
+        form = section("外观", FluentIcon.PALETTE, "选择浅色、深色或跟随系统")
         self.theme_combo = ComboBox(content)
         self.theme_combo.addItems(["Auto", "Light", "Dark"])
         self.theme_combo.setCurrentText(self.win.config.get("theme"))
         form.addRow("主题", self.theme_combo)
 
-        form = section("高级设置")
-        self.advanced_toggle = PushButton("展开文件名识别设置", content)
+        # ── 高级设置 ──────────────────────────────────────────────────────────
+        form = section("高级设置（文件名识别）", FluentIcon.FILTER, "按需加载自定义识别规则和 GuessIt 配置")
+        self.advanced_toggle = PushButton("展开识别规则设置", content)
         self.advanced_toggle.setCheckable(True)
         form.addRow(self.advanced_toggle)
-
         self.advanced_panel = QWidget(content)
         advanced = QFormLayout(self.advanced_panel)
         advanced.setContentsMargins(0, 0, 0, 0)
+        advanced.setSpacing(8)
         advanced.setRowWrapPolicy(QFormLayout.WrapLongRows)
-        hint = CaptionLabel("两项均可留空，直接使用基础识别。自定义规则可用于锁定 TMDB 或修正季集。", self.advanced_panel)
+        hint = CaptionLabel("两项均可留空，使用内置识别。自定义规则可锁定 TMDB 条目或修正季集。", self.advanced_panel)
         hint.setWordWrap(True)
         advanced.addRow(hint)
         self.rules_edit, _ = self._add_engine_path(
-            advanced, self.advanced_panel, "自定义识别规则", "rules_path", "留空不加载自定义规则", "规则 (*.txt)")
+            advanced, self.advanced_panel, "识别规则", "rules_path", "留空不加载自定义规则", "规则 (*.txt)")
         self.options_edit, _ = self._add_engine_path(
-            advanced, self.advanced_panel, "GuessIt 解析配置", "options_path", "留空使用 GuessIt 默认解析", "YAML (*.yaml *.yml)")
+            advanced, self.advanced_panel, "GuessIt 配置", "options_path", "留空使用 GuessIt 默认解析", "YAML (*.yaml *.yml)")
         form.addRow(self.advanced_panel)
         self.advanced_panel.hide()
         self.advanced_toggle.toggled.connect(self._toggle_advanced)
 
+        for title in ("命名与整理", "电影命名", "电视剧命名", "TMDB 与网络",
+                      "媒体分析", "外观", "高级设置（文件名识别）"):
+            sections.addWidget(cards[title])
         sections.addStretch(1)
         self.proxy_host.setEnabled(self.proxy_switch.isChecked())
         self.proxy_switch.checkedChanged.connect(self.proxy_host.setEnabled)
@@ -1700,7 +2021,6 @@ class SettingsInterface(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(ScrollArea.NoFrame)
         self._settings_surfaces = (scroll.viewport(), content)
-        # QFormLayout creates plain QLabels for string labels, not Fluent labels.
         self._settings_labels = []
         for form_layout in content.findChildren(QFormLayout):
             for row in range(form_layout.rowCount()):
@@ -1710,12 +2030,19 @@ class SettingsInterface(QWidget):
         qconfig.themeChangedFinished.connect(self._update_settings_background)
         self._update_settings_background()
         layout.addWidget(scroll, 1)
+        save_panel = QWidget(self)
+        panel_style(save_panel, "settingsSave",
+                    "background: #e9f0f5; border: 1px solid #dce5ed; border-radius: 9px;",
+                    "background: #1d2b39; border: 1px solid #2d3d4d; border-radius: 9px;")
+        save_layout = QVBoxLayout(save_panel)
+        save_layout.setContentsMargins(12, 7, 12, 7)
         footer = QHBoxLayout()
-        footer.addWidget(CaptionLabel("保存后重新预览，应用新的命名设置。", self), 1)
-        self.save_btn = PrimaryPushButton("保存设置", self)
+        footer.addWidget(CaptionLabel("模板保存后，重新预览即可应用。", save_panel), 1)
+        self.save_btn = PrimaryPushButton(FluentIcon.SAVE, "保存设置", save_panel)
         self.save_btn.clicked.connect(self._on_save)
         footer.addWidget(self.save_btn)
-        layout.addLayout(footer)
+        save_layout.addLayout(footer)
+        layout.addWidget(save_panel)
 
     def _update_settings_background(self):
         dark = isDarkTheme()
@@ -1764,7 +2091,11 @@ class SettingsInterface(QWidget):
 
     @staticmethod
     def _add_naming_preview(form, parent, label):
-        value = CaptionLabel("", parent)
+        value = styled_label(parent, "", size=12, light="#245a58", dark="#a6ddd6")
+        value.setTextFormat(Qt.PlainText)
+        panel_style(value, "settingsPathPreview",
+                    "color: #245a58; background: #edf6f5; border-radius: 7px; padding: 8px; font-size: 12px;",
+                    "color: #a6ddd6; background: #20383e; border-radius: 7px; padding: 8px; font-size: 12px;")
         value.setWordWrap(True)
         value.setTextInteractionFlags(Qt.TextSelectableByMouse)
         form.addRow(label, value)
@@ -1877,66 +2208,85 @@ class SettingsInterface(QWidget):
         self.win.notify("success", "已保存", "设置已保存", self)
 
 
-def archive_panel(parent, name):
-    surface = QWidget(parent)
-    panel_style(surface, name, "background: #fff; border: 1px solid #dce5ed; border-radius: 12px;",
-                "background: #1a2532; border: 1px solid #2d3d4d; border-radius: 12px;")
-    layout = QVBoxLayout(surface)
-    layout.setContentsMargins(15, 12, 15, 12)
-    layout.setSpacing(10)
-    return surface, layout
-
 
 class HistoryInterface(QWidget):
     def __init__(self, main_window: MainWindow):
         super().__init__()
         self.win = main_window
         self.batches = []
+        self._init_ui()
+        self.refresh()
+
+    STATUS_COLORS = {"已改名": ("#007064", "#83dfcb"), "已撤销": ("#526779", "#a7b9ca"),
+                     "部分撤销": ("#9c5b10", "#ffce8b")}
+
+    def _init_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 16)
-        layout.setSpacing(14)
-        layout.addWidget(page_heading(self, "历史记录", "按批次回看影视文件的改名与撤销结果"))
-        panel, body = archive_panel(self, "historyPanel")
+        layout.setSpacing(12)
+        layout.addWidget(page_heading(self, "历史记录", "按片名或批次状态查找改名记录"))
         toolbar = QHBoxLayout()
-        toolbar.addWidget(styled_label(panel, "改名批次", size=15, weight=600))
-        self.summary = styled_label(panel, "共 0 条记录", size=12, light="#00756b", dark="#81ddd0")
+        self.search_edit = LineEdit(self)
+        self.search_edit.setPlaceholderText("搜索片名")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setMaximumWidth(320)
+        toolbar.addWidget(self.search_edit, 1)
+        self.status_filter = ComboBox(self)
+        self.status_filter.addItems(["全部状态", *self.STATUS_COLORS])
+        toolbar.addWidget(self.status_filter)
+        self.summary = styled_label(self, "", size=12, light="#526779", dark="#a7b9ca")
         self.summary.setTextFormat(Qt.PlainText)
         toolbar.addWidget(self.summary)
-        toolbar.addStretch()
-        self.clear_btn = PushButton(FluentIcon.DELETE, "清空记录", panel)
-        self.clear_btn.clicked.connect(self._clear_history)
-        toolbar.addWidget(self.clear_btn)
-        body.addLayout(toolbar)
-        self.table = TableWidget(panel)
+        toolbar.addStretch(1)
+        refresh_btn = PushButton(FluentIcon.SYNC, "刷新", self)
+        refresh_btn.clicked.connect(self.refresh)
+        toolbar.addWidget(refresh_btn)
+        more = PushButton("⋯", self)
+        more.setFixedWidth(40)
+        more.setAccessibleName("更多历史记录操作")
+        more.setToolTip("更多操作")
+        self.history_menu = QMenu(more)
+        self.hide_action = self.history_menu.addAction("隐藏历史记录")
+        self.hide_action.triggered.connect(self._clear_history)
+        more.clicked.connect(lambda: self.history_menu.popup(more.mapToGlobal(more.rect().bottomLeft())))
+        toolbar.addWidget(more)
+        layout.addLayout(toolbar)
+
+        self.table = BatchTable(self)
         self.table.setColumnCount(5)
-        self.table.setShowGrid(False)
-        self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(44)
         self.table.setHorizontalHeaderLabels(["操作时间", "影视名称", "类型", "文件数", "批次状态"])
+        self.table.setAlternatingRowColors(False)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(40)
+        themed_style(self.table,
+                     "QTableView { background: #ffffff; border: 0; outline: 0; selection-background-color: transparent; }"
+                     " QTableView::item { border-bottom: 1px solid #e8edf2; padding-left: 10px; }",
+                     "QTableView { background: #1a2532; border: 0; outline: 0; selection-background-color: transparent; }"
+                     " QTableView::item { border-bottom: 1px solid #2d3d4d; padding-left: 10px; }")
         header = self.table.horizontalHeader()
-        header.setFixedHeight(36)
-        header.setMinimumSectionSize(78)
+        header.setFixedHeight(34)
+        header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         themed_style(header,
-                     "QHeaderView::section { background: #eef3f7; color: #41586a; border: 0; font-weight: 600; }",
-                     "QHeaderView::section { background: #253445; color: #bfcedc; border: 0; font-weight: 600; }")
-        for column in range(5):
-            header.setSectionResizeMode(column, QHeaderView.Stretch if column == 1 else QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(0, QHeaderView.Fixed)
-        header.resizeSection(0, 166)
+                     "QHeaderView::section { background: #eef3f7; color: #41586a; border: 0; font-weight: 600; padding-left: 10px; }",
+                     "QHeaderView::section { background: #253445; color: #bfcedc; border: 0; font-weight: 600; padding-left: 10px; }")
+        for col, width in ((0, 108), (2, 82), (3, 70), (4, 118)):
+            header.setSectionResizeMode(col, QHeaderView.Fixed)
+            header.resizeSection(col, width)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.cellDoubleClicked.connect(self._show_details)
-        self.empty = styled_label(panel, "暂无改名记录", size=16, weight=600, light="#526779", dark="#a7b9ca")
+        self.history_stack = QStackedLayout()
+        self.empty = styled_label(self, "暂无改名记录", size=17, weight=600, light="#526779", dark="#a7b9ca")
         self.empty.setAlignment(Qt.AlignCenter)
-        self.history_view = QStackedLayout()
-        self.history_view.addWidget(self.table)
-        self.history_view.addWidget(self.empty)
-        body.addLayout(self.history_view, 1)
-        body.addWidget(styled_label(panel, "双击批次查看原文件名、新文件名和逐文件状态。", size=12,
-                                    light="#526779", dark="#a7b9ca"))
-        layout.addWidget(panel, 1)
-        self.refresh()
+        self.history_stack.addWidget(self.empty)
+        self.history_stack.addWidget(self.table)
+        layout.addLayout(self.history_stack, 1)
+        layout.addWidget(styled_label(self, "双击记录查看批次详情", size=11, light="#526779", dark="#a7b9ca"))
+        self.search_edit.textChanged.connect(self._render_rows)
+        self.status_filter.currentIndexChanged.connect(self._render_rows)
+        qconfig.themeChangedFinished.connect(self._recolor_status)
 
     @staticmethod
     def _describe(batch):
@@ -1955,42 +2305,111 @@ class HistoryInterface(QWidget):
         kind = {"movie": "电影", "tv": "电视剧"}.get(next(iter(kinds), ''), "未识别")
         return title, "混合" if len(kinds) > 1 else kind
 
+    @staticmethod
+    def _batch_status(batch):
+        entries = batch["entries"]
+        undone = sum(bool(e.get("undone")) for e in entries)
+        if undone == len(entries):
+            return "已撤销"
+        return "部分撤销" if undone or batch.get("undo_closed") else "已改名"
+
     def refresh(self):
-        self.batches = []
-        self.table.setRowCount(0)
-        self.clear_btn.setEnabled(False)
-        self.history_view.setCurrentWidget(self.empty)
         try:
             batches = renamer.read_history(self.win.config.get("log_path"))
         except (OSError, ValueError) as exc:
-            self.summary.setText(f"无法读取历史记录：{exc}")
-            return
-        self.batches = [b for b in reversed(batches) if b['entries'] and not b.get('history_hidden')]
-        self.summary.setText(f"共 {len(self.batches)} 条记录")
-        self.clear_btn.setEnabled(bool(self.batches))
-        self.table.setRowCount(len(self.batches))
-        if self.batches:
-            self.history_view.setCurrentWidget(self.table)
-        for row, batch in enumerate(self.batches):
-            title, kind = self._describe(batch)
-            count = len(batch['entries'])
-            undone = sum(bool(entry.get('undone')) for entry in batch['entries'])
-            status = '已撤销' if undone == count else '部分撤销' if undone or batch.get('undo_closed') else '已改名'
-            timestamp = str(batch.get('created') or '')[:19].replace('T', ' ')
-            for col, value in enumerate((timestamp, title, kind, str(count), status)):
+            self.batches = []
+            self.history_entries = []
+            self.load_error = f"无法读取历史记录：{exc}"
+        else:
+            self.load_error = ""
+            self.batches = [b for b in reversed(batches) if b["entries"] and not b.get("history_hidden")]
+            self.history_entries = [(batch, *self._describe(batch), self._batch_status(batch)) for batch in self.batches]
+        self.hide_action.setEnabled(bool(self.batches))
+        self._render_rows()
+
+    def _render_rows(self):
+        query = self.search_edit.text().strip().casefold()
+        selected = self.status_filter.currentText()
+        visible = [(batch, title, kind, status) for batch, title, kind, status in self.history_entries
+                   if query in title.casefold() and (selected == "全部状态" or status == selected)]
+        self.table.clearSpans()
+        self.table.setRowCount(0)
+        self.row_batches = {}
+        self.history_stack.setCurrentIndex(int(bool(visible)))
+        self.empty.setText("无法读取历史记录" if self.load_error else
+                           "没有符合条件的记录" if self.batches else "暂无改名记录")
+        self.summary.setText(self.load_error or
+                             (f"共 {len(visible)} 个批次" if len(visible) == len(self.batches)
+                              else f"显示 {len(visible)} / {len(self.batches)} 个批次"))
+        today = date.today()
+        previous = object()
+        for batch, title, kind, status in visible:
+            stamp = str(batch.get("created") or "")[:19].replace("T", " ")
+            try:
+                moment = datetime.fromisoformat(stamp)
+            except ValueError:
+                moment = None
+            day = moment.date() if moment else None
+            if day != previous:
+                row = self.table.rowCount()
+                self.table.insertRow(row)
+                self.table.setRowHeight(row, 33)
+                self.table.setSpan(row, 0, 1, 5)
+                if day is None:
+                    label = "日期未知"
+                elif day in (today, today - timedelta(days=1)):
+                    label = ("今天" if day == today else "昨天") + f" · {day.month}月{day.day}日"
+                else:
+                    label = day.isoformat()
+                item = QTableWidgetItem(label)
+                item.setFlags(Qt.ItemIsEnabled)
+                font = item.font()
+                font.setBold(True)
+                item.setFont(font)
+                self.table.setItem(row, 0, item)
+                previous = day
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            self.row_batches[row] = batch
+            for col, value in enumerate((moment.strftime("%H:%M") if moment else stamp or "—",
+                                         title, kind, str(len(batch["entries"])), status)):
                 cell = QTableWidgetItem(value)
-                cell.setToolTip(value)
-                if col != 1:
-                    cell.setTextAlignment(Qt.AlignCenter)
+                cell.setToolTip(stamp if col == 0 else value)
+                if col == 1:
+                    font = cell.font()
+                    font.setBold(True)
+                    cell.setFont(font)
                 self.table.setItem(row, col, cell)
+        self._recolor_status()
+
+    def _recolor_status(self):
+        dark = int(isDarkTheme())
+        dots = {}
+        for label, colors in self.STATUS_COLORS.items():
+            pixmap = QPixmap(12, 12)
+            pixmap.fill(Qt.transparent)
+            painter = QPainter(pixmap)
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(colors[dark]))
+            painter.drawEllipse(3, 3, 6, 6)
+            painter.end()
+            dots[label] = QIcon(pixmap)
+        for row in range(self.table.rowCount()):
+            cell = self.table.item(row, 4)
+            if cell is None:
+                heading = self.table.item(row, 0)
+                heading.setForeground(QColor("#81ddd0" if dark else "#00756b"))
+            else:
+                cell.setIcon(dots[cell.text()])
 
     def _show_details(self, row, _column=0):
-        if not 0 <= row < len(self.batches):
+        batch = self.row_batches.get(row)
+        if batch is None:
             return
-        batch = self.batches[row]
         title, kind = self._describe(batch)
         parent = self.window()
-        dialog = MessageBoxBase(parent)
+        dialog = OwnerModal(parent)
         dialog.widget.setFixedWidth(min(640, max(250, parent.width() - 40)))
         heading = StrongBodyLabel(title, dialog.widget)
         heading.setWordWrap(True)
@@ -2019,7 +2438,7 @@ class HistoryInterface(QWidget):
     def _clear_history(self):
         if not self.batches:
             return
-        if QMessageBox.question(self, "清空记录", "清空历史列表？不会删除文件，也不会影响撤销。",
+        if QMessageBox.question(self, "隐藏历史记录", "隐藏全部历史批次（不限于当前筛选）？不会删除文件，也不会影响撤销。",
                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         path = self.win.config.get("log_path")
@@ -2033,106 +2452,331 @@ class HistoryInterface(QWidget):
         self.refresh()
 
 
-class LogHighlight(QSyntaxHighlighter):
-    PREFIX = re.compile(r"^(\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]) (\[(INFO|WARNING|ERROR)\])")
+class LogTrajectoryDelegate(QStyledItemDelegate):
+    def sizeHint(self, option, index):
+        return index.data(Qt.SizeHintRole) or QSize(0, 39)
 
-    def __init__(self, document):
-        super().__init__(document)
-        qconfig.themeChangedFinished.connect(self.rehighlight)
-
-    def highlightBlock(self, text):
-        if not (match := self.PREFIX.match(text)):
-            return
+    def paint(self, painter, option, index):
+        record = index.data(Qt.UserRole)
+        if not record:
+            return  # Expanded rows are rendered by the read-only editor widget.
+        stamp, severity, title, detail, _ = record
         dark = isDarkTheme()
-        colors = {"INFO": ("#006e62", "#79e0ce"), "WARNING": ("#8a5000", "#ffc87d"),
-                  "ERROR": ("#ad2a3a", "#ff9da8")}
-        stamp = QTextCharFormat()
-        stamp.setForeground(QColor("#9fb2c7" if dark else "#526779"))
-        self.setFormat(0, match.end(1), stamp)
-        tag = QTextCharFormat()
-        tag.setForeground(QColor(colors[match[3]][int(dark)]))
-        tag.setFontWeight(700)
-        self.setFormat(match.start(2), len(match[2]), tag)
+        rect = option.rect
+        x, y, width, height = rect.x(), rect.y(), rect.width(), rect.height()
+        foreground = QColor("#edf4fa" if dark else "#203343")
+        muted = QColor("#abc0d0" if dark else "#526779")
+        accent = QColor(({"ERROR": "#ffa5ae", "WARNING": "#ffd097"} if dark else
+                         {"ERROR": "#a43345", "WARNING": "#855311"}).get(severity, "#72cdbf" if dark else "#008579"))
+        painter.save()
+        painter.setClipRect(rect)
+        if option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
+            painter.fillRect(rect.adjusted(12, 0, 0, 0), QColor("#233747" if dark else "#eef6f5"))
+        painter.setPen(QColor("#2d494e" if dark else "#d3e9e6"))
+        painter.drawLine(x + 9, y, x + 9, y + height)
+        painter.setPen(QColor("#2d3d4d" if dark else "#edf1f5"))
+        painter.drawLine(x + 22, rect.bottom(), rect.right(), rect.bottom())
+        painter.fillRect(x + 6, y + (height - 7) // 2, 7, 7, accent)
+
+        def draw(left, available, text, color):
+            if available <= 0:
+                return
+            painter.setPen(color)
+            text = painter.fontMetrics().elidedText(text, Qt.ElideRight, available)
+            painter.drawText(x + left, y, available, height, Qt.AlignLeft | Qt.AlignVCenter, text)
+
+        draw(23, 75, stamp[11:] if stamp else "—", muted)
+        draw(109, 119 if detail else width - 217, title, accent if severity in ("ERROR", "WARNING") else foreground)
+        if detail:
+            draw(236, width - 340, detail, muted)
+        following = index.siblingAtRow(index.row() + 1)
+        expanded = following.isValid() and following.data(Qt.UserRole) is None
+        draw(width - 92, 88, "收起原文 ▴" if expanded else "展开原文 ▾", muted)
+        painter.restore()
 
 
 class LogInterface(QWidget):
     def __init__(self, main_window: MainWindow):
         super().__init__()
         self.win = main_window
+        self._visible = []
+        self._raw_text = ""
+        self._detail = None
         self._init_ui()
         self.refresh()
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 16)
-        layout.setSpacing(14)
-        layout.addWidget(page_heading(self, "运行日志", "查看识别、归档与异常信息，按级别或关键词筛选"))
-        panel, body = archive_panel(self, "logPanel")
-        toolbar = QHBoxLayout()
-        toolbar.addWidget(styled_label(panel, "日志记录", size=15, weight=600))
-        self.summary = styled_label(panel, "", size=12, light="#00756b", dark="#81ddd0")
-        toolbar.addWidget(self.summary)
-        toolbar.addStretch()
-        for icon, title, callback in ((FluentIcon.SYNC, "刷新", self.refresh),
-                                      (FluentIcon.SAVE, "导出", self._on_export),
-                                      (FluentIcon.DELETE, "清空", self._on_clear)):
-            button = PushButton(icon, title, panel)
-            button.clicked.connect(callback)
-            toolbar.addWidget(button)
-        body.addLayout(toolbar)
-
-        filters = QHBoxLayout()
-        filters.addWidget(styled_label(panel, "级别", size=12, weight=600))
-        self.level_combo = ComboBox(panel)
-        self.level_combo.addItems(["全部", "INFO", "WARNING", "ERROR"])
-        self.level_combo.setMinimumWidth(122)
-        filters.addWidget(self.level_combo)
-        self.search_edit = LineEdit(panel)
-        self.search_edit.setPlaceholderText("搜索文件名、批次或错误内容")
+        layout.setContentsMargins(24, 18, 24, 16)
+        layout.setSpacing(10)
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        heading = QVBoxLayout()
+        heading.setSpacing(3)
+        heading.addWidget(styled_label(self, "运行日志", size=22, weight=700))
+        heading.addWidget(styled_label(self, "按时间查看预览、归档和撤销记录", size=12,
+                                       light="#526779", dark="#a7b9ca"))
+        header.addLayout(heading)
+        header.addStretch(1)
+        self.search_edit = LineEdit(self)
+        self.search_edit.setPlaceholderText("搜索日志")
         self.search_edit.setClearButtonEnabled(True)
-        filters.addWidget(self.search_edit, 1)
-        body.addLayout(filters)
-        self.text = PlainTextEdit(panel)
-        self.text.setObjectName("appLogText")
-        self.text.setPlaceholderText("暂无匹配的日志记录")
-        self.text.setDocumentTitle("片鉴运行日志")
-        self.text.document().setDocumentMargin(12)
-        themed_style(self.text,
-                     "QPlainTextEdit { background: #f5f8fb; color: #24394b; border: 1px solid #dce5ed; border-radius: 8px; font-size: 13px; }",
-                     "QPlainTextEdit { background: #131d28; color: #dce8f3; border: 1px solid #2d3d4d; border-radius: 8px; font-size: 13px; }")
-        self.text.setReadOnly(True)
-        self.log_highlight = LogHighlight(self.text.document())
-        self.level_combo.currentIndexChanged.connect(self.refresh)
-        self.search_edit.textChanged.connect(self.refresh)
-        body.addWidget(self.text, 1)
-        body.addWidget(styled_label(panel, "导出仅包含当前筛选结果，保留原始文本格式。", size=12,
+        self.search_edit.setMaximumWidth(280)
+        self.search_edit.setAccessibleName("搜索日志")
+        header.addWidget(self.search_edit, 1)
+        header.addWidget(styled_label(self, "筛选", size=12, light="#526779", dark="#a7b9ca"))
+        self.level_combo = ComboBox(self)
+        self.level_combo.addItems(["全部", "INFO", "WARNING", "ERROR"])
+        self.level_combo.setMinimumWidth(106)
+        self.level_combo.setAccessibleName("日志级别")
+        header.addWidget(self.level_combo)
+        layout.addLayout(header)
+
+        panel = QWidget(self)
+        panel_style(panel, "logTrajectory", "background: #fff; border: 1px solid #dce5ed; border-radius: 10px;",
+                    "background: #1a2532; border: 1px solid #2d3d4d; border-radius: 10px;")
+        body = QVBoxLayout(panel)
+        body.setContentsMargins(10, 4, 10, 8)
+        body.setSpacing(0)
+        tabs = QHBoxLayout()
+        self.level_tabs = {}
+        for name, index in (("全部", 0), ("警告", 2), ("错误", 3)):
+            button = PushButton(name, panel)
+            button.setCheckable(True)
+            button.clicked.connect(lambda _, i=index: self._choose_level(i))
+            self.level_tabs[name] = (index, button)
+            tabs.addWidget(button)
+        tabs.addStretch()
+        tabs.addWidget(styled_label(panel, "时间顺序 · 最新在底部", size=12,
                                     light="#526779", dark="#a7b9ca"))
+        body.addLayout(tabs)
+        self.events = QListWidget(panel)
+        self.events.setWordWrap(False)
+        self.events.setAccessibleName("运行轨迹；点击记录展开原文")
+        self.events.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.events.setItemDelegate(LogTrajectoryDelegate(self.events))
+        themed_style(self.events, "QListWidget { background: #fff; border: 0; outline: 0; }",
+                     "QListWidget { background: #1a2532; border: 0; outline: 0; }")
+        self.events.itemClicked.connect(self._toggle_detail)
+        self.events.installEventFilter(self)
+        self.empty = styled_label(panel, "暂无运行日志", size=14, light="#526779", dark="#a7b9ca")
+        self.empty.setTextFormat(Qt.PlainText)
+        self.empty.setWordWrap(True)
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.stack = QStackedLayout()
+        self.stack.addWidget(self.events)
+        self.stack.addWidget(self.empty)
+        body.addLayout(self.stack, 1)
+        self.level_combo.currentIndexChanged.connect(self._render)
+        self.search_edit.textChanged.connect(self._render)
+        qconfig.themeChangedFinished.connect(self.events.viewport().update)
+        self.records = []
+        self.load_error = ""
         layout.addWidget(panel, 1)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        self.summary = styled_label(self, "", size=12, light="#526779", dark="#a7b9ca")
+        self.summary.setTextFormat(Qt.PlainText)
+        footer.addWidget(self.summary)
+        footer.addStretch(1)
+        refresh = PushButton(FluentIcon.SYNC, "刷新", self)
+        refresh.clicked.connect(self.refresh)
+        footer.addWidget(refresh)
+        clear = PushButton(FluentIcon.DELETE, "清空日志", self)
+        clear.clicked.connect(self._on_clear)
+        footer.addWidget(clear)
+        self.export_btn = PrimaryPushButton(FluentIcon.SAVE, "导出日志", self)
+        self.export_btn.setToolTip("导出当前显示的日志，保留完整纯文本")
+        self.export_btn.clicked.connect(self._on_export)
+        footer.addWidget(self.export_btn)
+        self.copy_btn = PushButton(FluentIcon.COPY, "复制全部", self)
+        self.copy_btn.setToolTip("复制当前显示的全部日志")
+        self.copy_btn.clicked.connect(self._copy_visible)
+        footer.addWidget(self.copy_btn)
+        layout.addLayout(footer)
+
+    def _copy_visible(self):
+        if content := self._raw_text:
+            QApplication.clipboard().setText(content)
+            InfoBar.success(title="已复制", content="当前显示的全部日志", parent=self,
+                            duration=1200, position=InfoBarPosition.TOP_RIGHT)
+
+    def _choose_level(self, index):
+        self.level_combo.setCurrentIndex(index)
+        self._sync_tabs()
+
+    def _sync_tabs(self):
+        counts = {"全部": len(self.records), "警告": 0, "错误": 0}
+        for _, level, _ in self.records:
+            if level == "WARNING":
+                counts["警告"] += 1
+            elif level == "ERROR":
+                counts["错误"] += 1
+        for label, (index, button) in self.level_tabs.items():
+            button.setChecked(index == self.level_combo.currentIndex())
+            button.setText(f"{label}  {counts[label]:,}")
 
     def refresh(self):
         path = Path(self.win.config.get("app_log_path"))
+        self.load_error = ""
         try:
             content = path.read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError:
             content = ""
         except OSError as exc:
-            self.text.setPlainText(f"无法读取日志：{exc}")
-            return
+            content = ""
+            self.load_error = f"无法读取日志：{renamer.redact_log(exc)}"
         content = renamer.redact_log(content)
+        self.records = []
+        for raw in self.PREFIX.split(content):
+            if not raw.strip():
+                continue
+            match = self.HEADER.match(raw)
+            self.records.append((match[1] if match else "", match[2] if match else "", raw.rstrip("\n")))
+        self._render()
+
+    PREFIX = re.compile(r"(?m)(?=^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] \[(?:INFO|WARNING|ERROR)\])")
+    HEADER = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] \[(INFO|WARNING|ERROR)\]\s*")
+
+    def _render(self):
+        bar = self.events.verticalScrollBar()
+        previous, at_end = bar.value(), bar.value() == bar.maximum()
+        self._detail = None
+        self.events.clear()
         level = self.level_combo.currentText()
         query = self.search_edit.text().strip().casefold()
-        records = [record for record in re.split(
-            r"(?m)(?=^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] \[(?:INFO|WARNING|ERROR)\])", content
-        ) if record.strip()]
-        visible = [record for record in records
-                   if (level == "全部" or re.match(rf"^\[[^\n]+?\] \[{level}\]", record))
-                   and query in record.casefold()]
-        self.summary.setText(f"显示 {len(visible)} / {len(records)} 条")
-        bar = self.text.verticalScrollBar()
-        previous = bar.value()
-        at_end = previous == bar.maximum()
-        self.text.setPlainText("\n".join(record.rstrip("\n") for record in visible))
+        self._visible = [rec for rec in self.records if (level == "全部" or level == rec[1]) and query in rec[2].casefold()]
+        self._raw_text = "\n".join(rec[2] for rec in self._visible)
+        self.events.setUpdatesEnabled(False)
+        try:
+            for stamp, severity, raw in self._visible:
+                message = self.HEADER.sub("", raw, count=1).split("\n", 1)[0]
+                message = re.sub(r"^\[[^\]]+\]\s+", "", message) or "原始日志"
+                title, sep, detail = message.partition("：")
+                if not sep or len(title) > 16:
+                    title, detail = message, ""
+                item = QListWidgetItem(f"{stamp} {severity} {message}")
+                item.setData(Qt.UserRole, (stamp, severity, title, detail, raw))
+                item.setToolTip(stamp)
+                self.events.addItem(item)
+        finally:
+            self.events.setUpdatesEnabled(True)
+        visible, total = len(self._visible), len(self.records)
+        count_text = f"共 {total:,} 条日志" if visible == total else f"显示 {visible:,} / {total:,} 条"
+        errors = sum(rec[1] == "ERROR" for rec in self._visible)
+        warnings = sum(rec[1] == "WARNING" for rec in self._visible)
+        self.summary.setText("日志读取失败" if self.load_error else f"{count_text}，{errors:,} 个错误，{warnings:,} 个警告")
+        self.empty.setText(self.load_error or ("暂无匹配的日志记录" if total else "暂无运行日志"))
+        self.stack.setCurrentWidget(self.events if visible else self.empty)
+        self.export_btn.setEnabled(bool(visible))
+        self.copy_btn.setEnabled(bool(visible))
+        self._sync_tabs()
+        self.events.doItemsLayout()
         bar.setValue(bar.maximum() if at_end else min(previous, bar.maximum()))
+
+    def eventFilter(self, obj, event):
+        if obj is self.events and event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            if item := self.events.currentItem():
+                self._toggle_detail(item)
+            return True
+        return super().eventFilter(obj, event)
+
+    def _toggle_detail(self, item):
+        record = item.data(Qt.UserRole)
+        if not record:
+            return
+        row = self.events.row(item)
+        if self._detail is not None:
+            old_row = self.events.row(self._detail)
+            was_open = old_row == row + 1
+            self.events.takeItem(old_row)
+            self._detail = None
+            if was_open:
+                return
+            row = self.events.row(item)
+        raw = record[-1]
+        content = self._detail_text(record)
+        detail = QListWidgetItem()
+        detail.setFlags(Qt.ItemIsEnabled)
+        detail.setSizeHint(QSize(0, min(320, max(96, 58 + 32 * len(content.splitlines())))))
+        self.events.insertItem(row + 1, detail)
+        self._detail = detail
+        panel = QWidget(self.events)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(24, 4, 10, 8)
+        layout.setSpacing(5)
+        toolbar = QHBoxLayout()
+        toolbar.addWidget(styled_label(panel, "批次详情", size=12, weight=700))
+        toolbar.addStretch()
+        copy = PushButton(FluentIcon.COPY, "复制原文", panel)
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(raw))
+        toolbar.addWidget(copy)
+        layout.addLayout(toolbar)
+        text = QTextBrowser(panel)
+        text.setAccessibleName("批次详情")
+        text.setOpenLinks(False)
+        text.setOpenExternalLinks(False)
+        text.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        text.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        text.document().setDocumentMargin(12)
+        text.setHtml(self._detail_html(content))
+        layout.addWidget(text, 1)
+        self.events.setItemWidget(detail, panel)
+        self.events.scrollToItem(detail)
+
+    @staticmethod
+    def _detail_html(content):
+        dark = isDarkTheme()
+        muted, accent, foreground = (("#abc0d0", "#8ddbd1", "#edf4fa") if dark else
+                                      ("#526779", "#006d62", "#203343"))
+        line = "#334657" if dark else "#dce7ec"
+        fragments = []
+        for index, value in enumerate(content.splitlines()):
+            value = value.strip()
+            left, arrow, right = value.partition(" → ")
+            label, sep, source = left.partition("：")
+            if index and arrow and sep and source:
+                destination, _, result = right.rpartition("；")
+                if not destination:
+                    destination, result = right, ""
+                status = f" · {escape(result)}" if result else ""
+                fragments.append(f'<hr style="color:{line}"><p style="margin:5px 0 4px;color:{accent}">'
+                                 f'<b>{escape(label)}</b>{status}</p>'
+                                 f'<p style="margin:2px 0"><span style="color:{muted}">原路径　</span>{escape(source)}</p>'
+                                 f'<p style="margin:2px 0 7px"><span style="color:{muted}">目标　　</span>{escape(destination)}</p>')
+            elif value:
+                color = foreground if index == 0 else muted
+                fragments.append(f'<p style="margin:3px 0;color:{color}">{escape(value)}</p>')
+        return f'<div style="color:{foreground};font-size:13px">' + "".join(fragments) + "</div>"
+
+    def _detail_text(self, record):
+        stamp, _, title, _, raw = record
+        if "\n" in raw:
+            return raw
+        if title not in ("预览完成", "重命名结束", "撤销结束"):
+            return raw
+        match = re.match(r"^\[[^\]]+\] \[\w+\] \[([^\]]+)\] ", raw)
+        if not match:
+            return raw + "\n\n此旧日志未保存逐项明细。"
+        try:
+            batches = renamer.read_history(self.win.config.get("log_path"))
+        except (OSError, ValueError):
+            return raw + "\n\n无法读取关联的历史记录。"
+        batch = next((b for b in batches if b.get("id") == match[1]), None)
+        if batch is None:
+            return raw + "\n\n未找到关联批次明细。"
+        undo = title == "撤销结束"
+        if undo and batch.get("undo_closed") != stamp:
+            return raw + "\n\n此旧日志无法与本次撤销明细准确对应。"
+        rows = []
+        for entry in batch["entries"]:
+            if undo and entry.get("undone") != stamp:
+                continue
+            source, target = (entry["new"], entry["old"]) if undo else (entry["old"], entry["new"])
+            rows.append(f"{entry.get('kind') or '文件'}：{source} → {target}")
+        return raw + ("\n\n历史记录中的文件明细：\n" + "\n".join(renamer.redact_log(row) for row in rows)
+                      if rows else "\n\n关联历史没有记录本次的文件明细。")
 
     def _on_clear(self):
         path = Path(self.win.config.get("app_log_path"))
@@ -2148,56 +2792,145 @@ class LogInterface(QWidget):
         self.refresh()
 
     def _on_export(self):
-        path, _ = QFileDialog.getSaveFileName(self, "导出日志", str(Path.home() / "Documents" / "Renamer" / "app.log"), "文本文件 (*.log *.txt)")
+        path, _ = QFileDialog.getSaveFileName(self, "导出日志",
+                                              str(Path.home() / "Documents" / "Renamer" / "app.log"),
+                                              "文本文件 (*.log *.txt)")
         if path:
-            Path(path).write_text(self.text.toPlainText(), encoding="utf-8")
+            Path(path).write_text(self._raw_text, encoding="utf-8")
+
+
+class AboutBanner(WorkbenchBanner):
+    def __init__(self, parent):
+        QWidget.__init__(self, parent)
+        self.setFixedHeight(186)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(28, 18, 28, 18)
+        row.setSpacing(20)
+        tile = QLabel(self)
+        tile.setFixedSize(70, 70)
+        tile.setAlignment(Qt.AlignCenter)
+        tile.setPixmap(QIcon(str(Path(__file__).with_name("renamer.ico"))).pixmap(46, 46))
+        surface = "background: #162d41; border: 1px solid #3c6170; border-radius: 16px;"
+        panel_style(tile, "aboutAppIcon", surface, surface)
+        row.addWidget(tile, 0, Qt.AlignVCenter)
+        names = QVBoxLayout()
+        names.setSpacing(4)
+        names.addStretch()
+        for value, size, color, weight in (("P I A N J I A N", 11, "#80dfd2", 700),
+                                            (APP_NAME, 38, "#f5fbff", 700),
+                                            ("影视重命名助手", 17, "#deebf3", 600),
+                                            ("批量改名、字幕联动与归档", 13, "#bacfdc", 400)):
+            names.addWidget(styled_label(self, value, size=size, weight=weight, light=color, dark=color))
+        names.addStretch()
+        row.addLayout(names, 1)
 
 
 class AboutInterface(QWidget):
     PROJECT_URL = "https://github.com/Hy360032/video-renamer"
     RULES_URL = "https://github.com/Hy360032/my-symedia-rule"
 
+    @staticmethod
+    def _card(parent, name, title):
+        card = QWidget(parent)
+        panel_style(card, name, "background: #fff; border: 1px solid #dce5ed; border-radius: 11px;",
+                    "background: #1a2532; border: 1px solid #2d3d4d; border-radius: 11px;")
+        body = QVBoxLayout(card)
+        body.setContentsMargins(18, 14, 18, 14)
+        body.setSpacing(8)
+        body.addWidget(styled_label(card, title, size=17, weight=700))
+        return card, body
+
     def __init__(self, main_window: MainWindow):
         super().__init__()
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 18, 24, 16)
-        layout.setSpacing(12)
-        layout.addWidget(WorkbenchBanner(self, "关于片鉴", "影视重命名助手 · 批量改名、字幕联动与归档"))
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 22, 24, 16)
+        scroll = ScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(ScrollArea.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: 0; }")
+        page = QWidget(scroll)
+        page.setObjectName("aboutSurface")
+        page.setStyleSheet("#aboutSurface { background: transparent; }")
+        scroll.setWidget(page)
+        outer.addWidget(scroll)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 6)
+        layout.setSpacing(14)
+        layout.addWidget(AboutBanner(page))
 
-        overview, content = archive_panel(self, "aboutOverview")
-        content.addWidget(styled_label(overview, "先预览，再归档", size=17, weight=600))
-        intro = styled_label(overview, "导入电影或剧集，核对目标文件名和归档位置，再执行改名。"
-                             "同名字幕随视频整理；改名后可在历史记录中查看结果，需要时撤销。",
-                             light="#526779", dark="#a7b9ca")
-        intro.setWordWrap(True)
-        content.addWidget(intro)
-        layout.addWidget(overview)
+        middle = QHBoxLayout()
+        middle.setSpacing(14)
+        workflow, body = self._card(page, "aboutWorkflow", "使用流程")
+        steps = QHBoxLayout()
+        steps.setSpacing(8)
+        for index, (icon, title, detail) in enumerate((
+            (FluentIcon.FOLDER, "导入素材", "选择视频或文件夹"),
+            (FluentIcon.VIEW, "核对预览", "确认片名和新路径"),
+            (FluentIcon.ACCEPT, "改名归档", "同名字幕随视频处理"),
+        )):
+            step = QVBoxLayout()
+            step.setSpacing(7)
+            tile = QWidget(workflow)
+            tile.setFixedSize(36, 36)
+            panel_style(tile, "aboutStepTile", "background: #e5f4f2; border-radius: 8px;",
+                        "background: #233f48; border-radius: 8px;")
+            tile_layout = QHBoxLayout(tile)
+            tile_layout.setContentsMargins(0, 0, 0, 0)
+            glyph = IconWidget(icon, tile)
+            glyph.setFixedSize(17, 17)
+            tile_layout.addWidget(glyph, 0, Qt.AlignCenter)
+            step.addWidget(tile)
+            step.addWidget(styled_label(workflow, title, size=14, weight=600))
+            caption = styled_label(workflow, detail, size=12, light="#526779", dark="#a7b9ca")
+            caption.setWordWrap(True)
+            step.addWidget(caption)
+            step.addStretch()
+            steps.addLayout(step, 1)
+            if index < 2:
+                arrow = IconWidget(FluentIcon.RIGHT_ARROW, workflow)
+                arrow.setFixedSize(15, 36)
+                steps.addWidget(arrow, 0, Qt.AlignTop)
+        body.addStretch()
+        body.addLayout(steps)
+        body.addStretch()
+        note = styled_label(workflow, "改名后可在历史记录查看批次，需要时可在工作台撤销。",
+                            size=12, light="#526779", dark="#a7b9ca")
+        note.setWordWrap(True)
+        body.addWidget(note)
+        middle.addWidget(workflow, 5)
 
-        tech, content = archive_panel(self, "aboutTechnology")
-        content.addWidget(styled_label(tech, "识别与分析", size=17, weight=600))
-        for name, detail in (("GuessIt", "解析文件名，补充识别中文季集号"),
-                             ("TMDB", "匹配影视条目和片名；使用时需配置 TMDB v3 API Key"),
-                             ("ffprobe / MediaInfo", "读取分辨率、编码、音轨等媒体信息")):
+        resources, body = self._card(page, "aboutResources", "项目资源")
+        body.setSpacing(4)
+        for icon, label, url in ((FluentIcon.GITHUB, "GitHub 项目", self.PROJECT_URL),
+                                 (FluentIcon.DOWNLOAD, "下载与更新", self.PROJECT_URL + "/releases/latest"),
+                                 (FluentIcon.HISTORY, "更新记录", self.PROJECT_URL + "/blob/main/CHANGELOG.md"),
+                                 (FluentIcon.FILTER, "可选识别规则", self.RULES_URL)):
             row = QHBoxLayout()
-            heading = styled_label(tech, name, weight=600)
-            heading.setFixedWidth(150)
-            row.addWidget(heading)
-            description = styled_label(tech, detail, light="#526779", dark="#a7b9ca")
-            description.setWordWrap(True)
-            row.addWidget(description, 1)
-            content.addLayout(row)
-        layout.addWidget(tech)
+            glyph = IconWidget(icon, resources)
+            glyph.setFixedSize(16, 16)
+            row.addWidget(glyph)
+            link = HyperlinkLabel(QUrl(url), label, resources)
+            link.setMinimumHeight(36)
+            row.addWidget(link, 0, Qt.AlignLeft)
+            row.addStretch()
+            chevron = IconWidget(FluentIcon.CHEVRON_RIGHT, resources)
+            chevron.setFixedSize(12, 12)
+            row.addWidget(chevron)
+            body.addLayout(row)
+        middle.addWidget(resources, 3)
+        layout.addLayout(middle)
 
-        links, content = archive_panel(self, "aboutLinks")
-        content.addWidget(styled_label(links, "项目资源", size=17, weight=600))
-        row = QHBoxLayout()
-        for url, label in ((self.PROJECT_URL, "GitHub 项目"),
-                           (self.PROJECT_URL + "/releases/latest", "下载与更新"),
-                           (self.RULES_URL, "可选识别规则")):
-            row.addWidget(HyperlinkLabel(QUrl(url), label, links))
-        row.addStretch(1)
-        content.addLayout(row)
-        layout.addWidget(links)
+        tech, body = self._card(page, "aboutComponents", "技术组件")
+        components = QHBoxLayout()
+        for label, detail in (("GuessIt", "文件名识别"), ("TMDB", "影视匹配"),
+                              ("ffprobe / MediaInfo", "媒体分析")):
+            column = QVBoxLayout()
+            column.setSpacing(3)
+            column.addWidget(styled_label(tech, label, size=14, weight=700, light="#00756b", dark="#a2ddd6"))
+            column.addWidget(styled_label(tech, detail, size=12, light="#526779", dark="#a7b9ca"))
+            components.addLayout(column, 1)
+        body.addLayout(components)
+        layout.addWidget(tech)
         layout.addStretch(1)
 
 
@@ -2213,7 +2946,8 @@ def _setup_crash_protection():
     def hook(exctype, value, tb):
         try:
             with open(base / "crash.log", "a", encoding="utf-8") as f:
-                f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {''.join(traceback.format_exception(exctype, value, tb))}\n")
+                f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
+                        f"{''.join(traceback.format_exception(exctype, value, tb))}\n")
         except Exception:
             pass
         old_hook(exctype, value, tb)
