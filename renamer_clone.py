@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PySide6.QtCore import QEvent, QObject, QRectF, QTimer, Qt
+from PySide6.QtCore import QEvent, QObject, QRectF, QTimer, QUrl, Qt
 from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPalette, QPen, QSyntaxHighlighter, QTextCharFormat, QTextOption
 from PySide6.QtWidgets import (
     QWidget, QAbstractButton, QVBoxLayout, QHBoxLayout, QFormLayout, QFileDialog,
@@ -339,7 +339,8 @@ def panel_style(widget, name, light, dark):
 class WorkbenchBanner(QWidget):
     """Compact film-strip masthead drawn at native resolution, with no image dependency."""
 
-    def __init__(self, parent):
+    def __init__(self, parent, title="影视重命名工作台",
+                 subtitle="批量识别电影与剧集，先核对新文件名，再改名归档。"):
         super().__init__(parent)
         self.setFixedHeight(114)
         layout = QVBoxLayout(self)
@@ -348,9 +349,9 @@ class WorkbenchBanner(QWidget):
         layout.addStretch()
         layout.addWidget(styled_label(self, "P I A N J I A N   /   片鉴", size=11, weight=600,
                                       light="#7ae1d7", dark="#7ae1d7"))
-        layout.addWidget(styled_label(self, "影视重命名工作台", size=27, weight=700,
+        layout.addWidget(styled_label(self, title, size=27, weight=700,
                                       light="#f6fbff", dark="#f6fbff"))
-        layout.addWidget(styled_label(self, "批量识别电影与剧集，先核对新文件名，再改名归档。",
+        layout.addWidget(styled_label(self, subtitle,
                                       light="#bacfdc", dark="#bacfdc"))
         layout.addStretch()
 
@@ -2153,22 +2154,50 @@ class LogInterface(QWidget):
 
 
 class AboutInterface(QWidget):
+    PROJECT_URL = "https://github.com/Hy360032/video-renamer"
+    RULES_URL = "https://github.com/Hy360032/my-symedia-rule"
+
     def __init__(self, main_window: MainWindow):
         super().__init__()
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 16)
-        card = CardWidget(self)
-        inner = QVBoxLayout(card)
-        inner.setSpacing(8)
-        layout.addWidget(page_heading(self, f"关于 {APP_NAME}", "影视文件重命名与归档"))
-        inner.setContentsMargins(18, 16, 18, 16)
-        title = StrongBodyLabel("识别与分析", card)
-        desc = BodyLabel("基于 guessit + TMDB + ffprobe 的视频重命名工具。", card)
-        link = BodyLabel("规则仓库: https://github.com/Hy360032/my-symedia-rule", card)
-        inner.addWidget(title)
-        inner.addWidget(desc)
-        inner.addWidget(link)
-        layout.addWidget(card)
+        layout.setContentsMargins(24, 18, 24, 16)
+        layout.setSpacing(12)
+        layout.addWidget(WorkbenchBanner(self, "关于片鉴", "影视重命名助手 · 批量改名、字幕联动与归档"))
+
+        overview, content = archive_panel(self, "aboutOverview")
+        content.addWidget(styled_label(overview, "先预览，再归档", size=17, weight=600))
+        intro = styled_label(overview, "导入电影或剧集，核对目标文件名和归档位置，再执行改名。"
+                             "同名字幕随视频整理；改名后可在历史记录中查看结果，需要时撤销。",
+                             light="#526779", dark="#a7b9ca")
+        intro.setWordWrap(True)
+        content.addWidget(intro)
+        layout.addWidget(overview)
+
+        tech, content = archive_panel(self, "aboutTechnology")
+        content.addWidget(styled_label(tech, "识别与分析", size=17, weight=600))
+        for name, detail in (("GuessIt", "解析文件名，补充识别中文季集号"),
+                             ("TMDB", "匹配影视条目和片名；使用时需配置 TMDB v3 API Key"),
+                             ("ffprobe / MediaInfo", "读取分辨率、编码、音轨等媒体信息")):
+            row = QHBoxLayout()
+            heading = styled_label(tech, name, weight=600)
+            heading.setFixedWidth(150)
+            row.addWidget(heading)
+            description = styled_label(tech, detail, light="#526779", dark="#a7b9ca")
+            description.setWordWrap(True)
+            row.addWidget(description, 1)
+            content.addLayout(row)
+        layout.addWidget(tech)
+
+        links, content = archive_panel(self, "aboutLinks")
+        content.addWidget(styled_label(links, "项目资源", size=17, weight=600))
+        row = QHBoxLayout()
+        for url, label in ((self.PROJECT_URL, "GitHub 项目"),
+                           (self.PROJECT_URL + "/releases/latest", "下载与更新"),
+                           (self.RULES_URL, "可选识别规则")):
+            row.addWidget(HyperlinkLabel(QUrl(url), label, links))
+        row.addStretch(1)
+        content.addLayout(row)
+        layout.addWidget(links)
         layout.addStretch(1)
 
 
