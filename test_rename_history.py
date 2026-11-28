@@ -294,7 +294,13 @@ class HistoryTests(unittest.TestCase):
         home._fill_table(home.plan)
 
         def inspect_dialog(dialog):
-            seen.append((dialog.findChild(StrongBodyLabel).text(), dialog.yesButton.text(),
+            self.assertIs(dialog.buttonLayout.itemAt(0).widget(), dialog.yesButton)
+            self.assertEqual(dialog.yesButton.text(), "复制内容")
+            with patch.object(QApplication, "clipboard") as clipboard, patch.object(dialog, "accept") as accept:
+                dialog.yesButton.click()
+                clipboard.return_value.setText.assert_called_once_with(dialog.findChild(PlainTextEdit).toPlainText())
+                accept.assert_not_called()
+            seen.append((dialog.findChild(StrongBodyLabel).text(), dialog.cancelButton.text(),
                          [(f.toPlainText(), f.isReadOnly()) for f in dialog.findChildren(PlainTextEdit)]))
             return 0
 
@@ -309,6 +315,42 @@ class HistoryTests(unittest.TestCase):
         self.assertTrue((self.root / 'old.mkv').exists())
         self.assertTrue((self.root / 'old.zh.ass').exists())
         self.assertFalse((self.root / 'new.mkv').exists())
+
+    def test_cell_preview_drag_only_moves_owner_from_title_bar(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        from renamer_clone import QApplication, CellPreviewDialog, FluentWindow
+
+        app = QApplication.instance() or QApplication([])
+        owner = FluentWindow()
+        owner.setMicaEffectEnabled(False)
+        owner.resize(900, 650)
+        owner.show()
+        dialog = CellPreviewDialog(owner)
+        dialog.show()
+        app.processEvents()
+        bar = owner.titleBar
+        for target, cursor, moves in (
+            (dialog.windowMask, bar.mapToGlobal(QPoint(250, 20)), True),
+            (dialog.windowMask, bar.closeBtn.mapToGlobal(bar.closeBtn.rect().center()), False),
+            (dialog.windowMask, owner.mapToGlobal(QPoint(20, 150)), False),
+            (dialog.widget, dialog.widget.mapToGlobal(QPoint(10, 10)), False),
+        ):
+            with self.subTest(target=target.objectName(), moves=moves):
+                initial, panel = owner.pos(), dialog.widget.pos()
+                shift = QPoint(36, 23)
+                for kind, position, button, held in (
+                    (QEvent.MouseButtonPress, cursor, Qt.LeftButton, Qt.LeftButton),
+                    (QEvent.MouseMove, cursor + shift, Qt.NoButton, Qt.LeftButton),
+                    (QEvent.MouseButtonRelease, cursor + shift, Qt.LeftButton, Qt.NoButton),
+                ):
+                    event = QMouseEvent(kind, QPointF(target.mapFromGlobal(position)), QPointF(position), button, held, Qt.NoModifier)
+                    QApplication.sendEvent(target, event)
+                self.assertEqual(owner.pos(), initial + shift if moves else initial)
+                self.assertEqual(dialog.widget.pos(), panel)
+        dialog.hide()
+        owner.close()
 
     def test_gui_rename_progress_tracks_actual_outcomes(self):
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -335,6 +377,83 @@ class HistoryTests(unittest.TestCase):
         home._on_undo()
         self.assertEqual(home.table.item(0, 6).text(), '已撤销')
         self.assertTrue((self.root / 'a.zh.ass').exists())
+
+    def test_gui_preview_logs_one_summary_and_groups_repeated_failures(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from renamer_clone import QApplication, HomeInterface
+
+        app = QApplication.instance() or QApplication([])
+        def log(message, level='INFO', **_):
+            self.report(level, message)
+
+        home = HomeInterface(SimpleNamespace(config={'suffix': ''}, notify=lambda *_: None, log=log))
+        normal = [dict(old=str(self.root / f'normal-{i}.mkv'),
+                       new=str(self.root / f'renamed-{i}.mkv'), subs=[],
+                       probed={'video_codec_raw': 'hevc'}, status='matched') for i in range(2)]
+        repeated_reason = '媒体信息读取失败'
+        separate_reason = '文件格式不受支持'
+        issues = [dict(old=str(self.root / f'issue-{i}.mkv'), error=reason)
+                  for i, reason in enumerate((repeated_reason, repeated_reason, separate_reason))]
+
+        home._finish_preview(normal + issues)
+
+        self.assertEqual(home.table.rowCount(), 5)
+        info = [message for level, message in self.logs if level == 'INFO']
+        self.assertEqual(len(info), 1, self.logs)
+        self.assertIn('预览', info[0])
+        self.assertRegex(info[0], r'共\s*5\s*个')
+        self.assertRegex(info[0], r'需处理\s*3\b')
+        self.assertRegex(info[0], r'可(?:执行|重命名)\s*2\b')
+        for item in normal:
+            for field in ('old', 'new'):
+                self.assertTrue(all(Path(item[field]).name not in message for _, message in self.logs), self.logs)
+        errors = [message for level, message in self.logs if level == 'ERROR']
+        self.assertEqual(len(errors), 2, self.logs)
+        for reason in (repeated_reason, separate_reason):
+            self.assertEqual(sum(reason in message for message in errors), 1, errors)
+        grouped = next(message for message in errors if repeated_reason in message)
+        self.assertRegex(grouped, r'(?<!\d)2\s*(?:个|项|条)|[×x]\s*2\b')
+        self.assertTrue(any(Path(item['old']).name in grouped for item in issues[:2]), grouped)
+
+    def test_gui_file_action_logs_batches_and_preserves_history(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from renamer_clone import QApplication, HistoryInterface, HomeInterface
+
+        app = QApplication.instance() or QApplication([])
+        def log(message, level='INFO', **_):
+            self.report(level, message)
+
+        win = SimpleNamespace(config={'suffix': '', 'log_path': str(self.history)},
+                              notify=lambda *_: None, log=log, log_error=lambda exc: self.fail(str(exc)),
+                              log_page=SimpleNamespace(refresh=lambda: None))
+        win.history = HistoryInterface(win)
+        home = HomeInterface(win)
+        home.plan = self.plan('original-a', 'target-a', subs=True) + self.plan('original-b', 'target-b')
+        for item in home.plan:
+            item.update(probed={'video_codec_raw': 'hevc'})
+        entries = [home.plan[0], *home.plan[0]['subs'], home.plan[1]]
+        expected_pairs = {(item['old'], item['new']) for item in entries}
+
+        home._run_file_action('重命名', renamer.apply_plan, home.plan, self.history)
+        self.assertEqual(win.history.table.rowCount(), 1)
+        batches = renamer.read_history(self.history)
+        self.assertEqual(len(batches), 1)
+        self.assertEqual({(entry['old'], entry['new']) for entry in batches[0]['entries']}, expected_pairs)
+        self.assertTrue(all(not Path(old).exists() and Path(new).exists() for old, new in expected_pairs))
+
+        home._run_file_action('撤销', renamer.undo, self.history)
+        self.assertEqual(win.history.table.rowCount(), 1)
+        self.assertTrue(all(entry.get('undone') for entry in renamer.read_history(self.history)[0]['entries']))
+        self.assertTrue(all(Path(old).exists() and not Path(new).exists() for old, new in expected_pairs))
+        self.assertEqual([level for level, _ in self.logs], ['INFO', 'INFO'], self.logs)
+        for (_, message), action in zip(self.logs, ('重命名', '撤销')):
+            self.assertIn(action, message)
+            self.assertRegex(message, r'成功\s*3\b')
+            self.assertRegex(message, r'跳过\s*0\b')
+            self.assertRegex(message, r'失败\s*0\b')
+            for old, new in expected_pairs:
+                self.assertNotIn(Path(old).name, message)
+                self.assertNotIn(Path(new).name, message)
 
     def test_hundred_part_episodes_preview_with_one_tmdb_lookup(self):
         from threading import Event
@@ -567,8 +686,9 @@ class HistoryTests(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         with patch.object(Config, 'PATH', self.root / 'settings.json'):
             cfg = Config()
-            notifications = []
-            win = SimpleNamespace(config=cfg, notify=lambda *args: notifications.append(args), _apply_theme=lambda: None)
+            notifications, logs = [], []
+            win = SimpleNamespace(config=cfg, notify=lambda *args: notifications.append(args),
+                                  _apply_theme=lambda: None, log=lambda *args: logs.append(args))
             cfg.data.update(rules_path='my-rules.txt', options_path='my-options.yaml')
             settings = SettingsInterface(win)
             self.assertTrue(settings.advanced_panel.isHidden())
@@ -613,9 +733,8 @@ class HistoryTests(unittest.TestCase):
             movie_file.setCursorPosition(len('{Title_CN}'))
             file_tags.setCurrentIndex(file_tags.findData('Year'))
             self.assertEqual(movie_file.text(), '{Title_CN}{Year}{ext}')
-            settings._apply_115_preset('tv')
             self.assertEqual(movie_file.text(), '{Title_CN}{Year}{ext}')
-            self.assertEqual(tv_file.text(), renamer.SYMEDIA_115['tv'])
+            self.assertEqual(tv_file.text(), renamer.FILE_TPL)
             self.assertIn('Season 1', settings.naming_previews['tv'].text())
             self.assertNotIn('Season', settings.naming_previews['movie'].text())
             self.assertIn('盗梦空间2010.mkv', settings.naming_previews['movie'].text())
@@ -623,27 +742,38 @@ class HistoryTests(unittest.TestCase):
             settings.naming_reset_buttons['movie'].click()
             self.assertEqual(movie_file.text(), renamer.FILE_TPL)
             self.assertEqual(movie_folder.text(), renamer.DEFAULT_FOLDER_TEMPLATE)
-            self.assertEqual(tv_file.text(), renamer.SYMEDIA_115['tv'])
+            self.assertEqual(tv_file.text(), renamer.FILE_TPL)
             self.assertEqual(settings.season_template_edit.text(), 'Season {season}')
             movie_file.setText('{Title_CN}{Year}{ext}')
+            tv_file.setText('{bad_tag}')
             tv_folder.setText('剧集 {title}')
+            self.assertIn('模板无效', settings.naming_previews['tv'].text())
             settings.naming_reset_buttons['tv'].click()
             self.assertEqual(tv_file.text(), renamer.FILE_TPL)
             self.assertEqual(tv_folder.text(), renamer.DEFAULT_FOLDER_TEMPLATE)
-            self.assertEqual(settings.season_template_edit.text(), renamer.DEFAULT_SEASON_TEMPLATE)
-            self.assertIn('Season 01', settings.naming_previews['tv'].text())
+            self.assertEqual(settings.season_template_edit.text(), 'Season {season}')
+            self.assertIn('Season 1', settings.naming_previews['tv'].text())
             self.assertEqual(movie_file.text(), '{Title_CN}{Year}{ext}')
             self.assertFalse(cfg.PATH.exists())
-            settings._apply_115_preset('tv')
             settings.save_btn.click()
             self.assertEqual(notifications[-1][0], 'success')
             self.assertEqual(Config().get('tmdb_cache_hours'), 48)
             self.assertEqual(Config().get('movie_file_template'), '{Title_CN}{Year}{ext}')
-            self.assertEqual(Config().get('tv_file_template'), renamer.SYMEDIA_115['tv'])
+            self.assertEqual(Config().get('tv_file_template'), renamer.FILE_TPL)
             self.assertEqual(Config().get('ffprobe_path'), str(ff))
             self.assertEqual(Config().get('mediainfo_path'), str(mi))
             self.assertEqual(Config().get('rules_path'), 'my-rules.txt')
             self.assertEqual(Config().get('options_path'), 'my-options.yaml')
+            self.assertEqual(len(logs), 1)
+            self.assertIn('电影文件名模板', logs[0][0])
+            self.assertIn('媒体分析引擎', logs[0][0])
+            settings.save_btn.click()
+            self.assertEqual(len(logs), 1)
+            with patch.object(cfg, 'save', return_value=False):
+                movie_file.setText('{Title_EN}{ext}')
+                settings.save_btn.click()
+            self.assertEqual(logs[-1], ('保存设置失败：无法写入配置文件', 'ERROR'))
+            self.assertEqual(cfg.get('movie_file_template'), '{Title_CN}{Year}{ext}')
 
     def test_gui_history_and_log_filters(self):
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
