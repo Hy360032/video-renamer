@@ -1,50 +1,47 @@
 # 片鉴 · 影视重命名助手
 
-Windows 单文件版：[GitHub Releases](https://github.com/Hy360032/video-renamer/releases/latest)
+片鉴是一个 Windows 桌面工具，用于批量识别、重命名和归档电影与电视剧。**先预览改名结果，再动文件**；同名字幕会随视频一起处理。
 
-影视视频重命名工具：读取文件名规则 + guessit + ffprobe/MediaInfo + TMDB 中文名，按 Symedia 风格模板批量重命名，并联动同 stem 字幕。
+[下载 Windows 单文件版](https://github.com/Hy360032/video-renamer/releases/latest) · [更新记录](CHANGELOG.md) · [可选识别规则](https://github.com/Hy360032/my-symedia-rule)
 
-## 功能
-- 规则预处理（my-symedia-rule/custom_words.txt 左式正则 => 右式，支持锁定与偏移捕获）
-- guessit 解析 + 中文季集兜底
-- ffprobe / MediaInfo 双引擎元数据分析
-- TMDB v3 API Key 补中文名、搜索/批量搜索、TMDB 缓存
-- 蓝光/REMUX 推断（无损音频 + 码率）
-- Fluent UI（PySide6 + PySide6-Fluent-Widgets）：影视工作台、批次历史、运行日志、设置、关于，支持浅色和深色主题
-- 预览 / 执行重命名 / JSON 日志撤销 / 字幕联动
-- 崩溃保护（faulthandler + crash.log）
+## 快速上手
 
-## 依赖
-```text
-requests
-guessit==3.8.0
-PyYAML
-PySide6
-PySide6-Fluent-Widgets
-pymediainfo
-```
+1. 到 [GitHub Releases](https://github.com/Hy360032/video-renamer/releases/latest) 下载 `Pianjian-v*.exe`，双击运行，无需安装 Python。
+2. 拖入视频或文件夹，也可以用工作台上的「选择文件」或「选择文件夹」。程序会在后台扫描并生成预览。
+3. 核对原文件名、集数和新文件名。双击表格可看完整内容；识别有误时，可修正片名、季数或集数偏移，再预览。
+4. 确认后点击「改名并归档」。改名前后的文件名可在「历史记录」里查看；需要恢复时，用工作台上的「撤销」。
 
-## 运行
+## 能做什么
+
+| 功能 | 说明 |
+| --- | --- |
+| 影视识别 | 用 GuessIt 和中文季集规则解析文件名；可借助 TMDB 匹配影视条目，也可手动确认。 |
+| 媒体分析 | 用 ffprobe 或 MediaInfo 读取分辨率、编码、音轨等信息，供命名模板使用。 |
+| 批量改名与归档 | 电影、电视剧各用一套文件名和文件夹模板；剧集可使用独立季目录。 |
+| 字幕联动 | 改名时同步处理关联的同名字幕。 |
+| 历史与日志 | 历史保留批次及文件明细；运行日志汇总处理结果与异常，支持筛选和导出。 |
+
+## 首次使用时怎么设
+
+- **TMDB**：需要在线匹配时，在「设置」填入 TMDB v3 API Key。未配置时仍可做本地文件名识别。直连 TMDB 不通时，可在设置中配置代理。
+- **媒体分析**：默认使用 ffprobe；可从 PATH 查找，也可手动指定路径。Windows 单文件版内含 MediaInfo 库，不想单独配置 ffprobe 时，可改用 MediaInfo。
+- **命名模板**：默认使用中文片名。电影和电视剧的模板可分别修改、预览或恢复默认，保存后重新预览即可应用。
+- **识别规则**：默认不依赖外部规则。需要时，在「设置 → 高级设置」选择 `custom_words.txt` 或 `options.yaml`。
+
+## 从源码运行与打包
+
+在仓库目录运行：
+
 ```powershell
-pip install -r requirements.txt
-$env:TMDB_API="你的TMDB v3 api key"
+python -m pip install -r requirements.txt
 python renamer_clone.py
 ```
 
-## 打包 exe
+打包 Windows 单文件版，输出路径须不存在：
+
 ```powershell
 python -m pip install "pyinstaller>=6.22,<7"
-python build_windows.py D:/Downloads/片鉴.exe
+python build_windows.py D:/Downloads/Pianjian-dev.exe
 ```
 
-脚本只收集运行所需的依赖和资源，保留图标及 MediaInfo 库，不覆盖现有 EXE。
-
-## 说明
-- 默认使用 GuessIt 自带规则和中文季集兜底，不读取外部识别文件。需要时在「设置 → 高级设置」选用，也可在命令行传入 `--rules` 和 `--options`。
-- TMDB API Key 走 v3 api_key 查询参数；本机直连 TMDB 不通时在设置页开启代理。
-- 命名模板与 Symedia 兼容，默认使用中文标题。电影和剧集可各自恢复默认模板，保存设置后生效。
-- 运行日志按批次汇总并合并重复异常；改名前后的文件名可在历史记录中双击批次查看。
-
-## 外部依赖
-- 仓库保留可选的 `custom_words.txt`（上游：https://github.com/Hy360032/my-symedia-rule）与 `options.yaml`，不需要随 EXE 分发。
-- ffprobe 需在 PATH；也可在设置页切换 MediaInfo 引擎
+运行回归用例：`python -m unittest -q`。核心识别与改名逻辑在 [renamer.py](renamer.py)，桌面界面在 [renamer_clone.py](renamer_clone.py)。
