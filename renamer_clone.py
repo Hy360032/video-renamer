@@ -17,10 +17,10 @@ from datetime import date, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PySide6.QtCore import QSize, QEvent, QObject, QRectF, QTimer, QUrl, Qt
-from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPalette, QPen, QPixmap, QTextOption
+from PySide6.QtCore import QSize, QEvent, QObject, QPointF, QRect, QRectF, QTimer, QUrl, Qt
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QLinearGradient, QPainter, QPalette, QPen, QPixmap, QTextOption
 from PySide6.QtWidgets import (
-    QWidget, QAbstractButton, QVBoxLayout, QHBoxLayout, QFormLayout, QFileDialog,
+    QWidget, QAbstractButton, QVBoxLayout, QHBoxLayout, QFormLayout, QFileDialog, QFrame, QGraphicsDropShadowEffect,
     QHeaderView, QAbstractItemView, QTableWidgetItem, QProgressBar,
     QApplication, QMenu, QInputDialog as QtInputDialog, QDialog, QListWidget,
     QListWidgetItem, QDialogButtonBox, QMessageBox as QtMessageBox, QLabel, QSizePolicy, QStackedLayout, QStyle, QStyledItemDelegate, QTextBrowser,
@@ -31,6 +31,11 @@ from qfluentwidgets import (
     CaptionLabel, LineEdit, PasswordLineEdit, ComboBox, SwitchButton,
     PushButton, PrimaryPushButton, TableWidget, ScrollArea, HyperlinkLabel, PlainTextEdit, setCustomStyleSheet, isDarkTheme, qconfig,
 )
+try:
+    from qfluentwidgets import RoundMenu, Action as FluentAction
+except ImportError:
+    RoundMenu = None
+    FluentAction = None
 
 from qfluentwidgets.components.widgets.table_view import TableItemDelegate
 
@@ -231,18 +236,41 @@ class QMessageBox(QtMessageBox):
 class TMDBSelectionDialog(QDialog):
     def __init__(self, candidates, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("TMDB选择对话框")
+        self.setWindowTitle("选择 TMDB 匹配条目")
+        self.setMinimumWidth(450)
         self.candidates = candidates
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 6, 4, 4)
+        layout.setSpacing(10)
+        layout.addWidget(styled_label(self, "请双击或选中正确的影视条目", size=12,
+                                      light=UI["text_sub_l"], dark=UI["text_sub_d"]))
         self.list = QListWidget(self)
+        self.list.setSpacing(4)
+        themed_style(
+            self.list,
+            f"QListWidget {{ background: {UI['surface_sub_l']}; border: 1px solid {UI['border_l']}; border-radius: 10px; padding: 5px; outline: 0; }}"
+            f" QListWidget::item {{ color: {UI['text_l']}; padding: 9px 12px; border-radius: 7px; }}"
+            f" QListWidget::item:hover {{ background: #ededf0; }}"
+            f" QListWidget::item:selected {{ background: #18181b; color: #ffffff; font-weight: 600; }}",
+            f"QListWidget {{ background: {UI['canvas_d']}; border: 1px solid {UI['border_d']}; border-radius: 10px; padding: 5px; outline: 0; }}"
+            f" QListWidget::item {{ color: {UI['text_d']}; padding: 9px 12px; border-radius: 7px; }}"
+            f" QListWidget::item:hover {{ background: #22252d; }}"
+            f" QListWidget::item:selected {{ background: #f4f4f5; color: #111215; font-weight: 600; }}",
+        )
         for c in candidates:
-            label = f"{c.get('title_cn') or c.get('title') or ''} ({c.get('year','')}) [{c.get('media_type','')}]"
+            media = {"movie": "电影", "tv": "电视剧"}.get(c.get("media_type"), c.get("media_type") or "未知")
+            year = c.get("year") or "年份未知"
+            label = f"{c.get('title_cn') or c.get('title') or ''}  ({year})  ·  {media}"
             it = QListWidgetItem(label)
             it.setData(Qt.UserRole, c)
             self.list.addItem(it)
+        if self.list.count():
+            self.list.setCurrentRow(0)
         self.list.itemDoubleClicked.connect(lambda _: self.accept())
         layout.addWidget(self.list)
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.button(QDialogButtonBox.Ok).setText("确认选择")
+        btns.button(QDialogButtonBox.Cancel).setText("取消")
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
@@ -298,17 +326,19 @@ class TMDBManualSearchDialog(OwnerModal):
         layout.addWidget(filter_panel)
 
         self.result_list = QListWidget(self.widget)
-        self.result_list.setSpacing(3)
+        self.result_list.setSpacing(5)
         self.result_list.setAccessibleName("TMDB 匹配结果")
-        themed_style(self.result_list,
-                     "QListWidget { background: transparent; border: 0; outline: 0; }"
-                     " QListWidget::item { border-bottom: 1px solid #e5edf3; border-radius: 6px; }"
-                     " QListWidget::item:hover { background: #edf4f8; }"
-                     " QListWidget::item:selected { background: #ddf3ef; }",
-                     "QListWidget { background: transparent; border: 0; outline: 0; }"
-                     " QListWidget::item { border-bottom: 1px solid #2d3d4d; border-radius: 6px; }"
-                     " QListWidget::item:hover { background: #233444; }"
-                     " QListWidget::item:selected { background: #24464a; }")
+        themed_style(
+            self.result_list,
+            f"QListWidget {{ background: {UI['surface_sub_l']}; border: 1px solid {UI['border_l']}; border-radius: 10px; padding: 5px; outline: 0; }}"
+            f" QListWidget::item {{ background: #ffffff; border: 1px solid {UI['divider_l']}; border-radius: 8px; }}"
+            f" QListWidget::item:hover {{ background: #f2f3f6; border-color: #d6d9e0; }}"
+            f" QListWidget::item:selected {{ background: #eceef2; border-color: #18181b; }}" + SCROLLBAR_QSS_LIGHT,
+            f"QListWidget {{ background: {UI['canvas_d']}; border: 1px solid {UI['border_d']}; border-radius: 10px; padding: 5px; outline: 0; }}"
+            f" QListWidget::item {{ background: {UI['card_d']}; border: 1px solid {UI['divider_d']}; border-radius: 8px; }}"
+            f" QListWidget::item:hover {{ background: #20232b; border-color: #353946; }}"
+            f" QListWidget::item:selected {{ background: #252934; border-color: #d4d4d8; }}" + SCROLLBAR_QSS_DARK,
+        )
         self.result_list.itemDoubleClicked.connect(lambda _: self.accept())
         self.result_stack = QStackedLayout()
         self.result_stack.addWidget(self.result_list)
@@ -479,7 +509,62 @@ class TMDBManualSearchDialog(OwnerModal):
         return it.data(Qt.UserRole) if it else None
 
 
-# ── UI helpers ────────────────────────────────────────────────────────────────
+# ── Restrained Matte Minimalist Design System ─────────────────────────────────
+
+UI = {
+    "accent_l": "#2563eb",
+    "accent_d": "#3b82f6",
+    "accent_soft_l": "#eff6ff",
+    "accent_soft_d": "#172554",
+    "accent_text_l": "#1d4ed8",
+    "accent_text_d": "#93c5fd",
+    "window_l": "#eef0f5",
+    "window_d": "#0b0d12",
+    "canvas_l": "#f5f6fa",
+    "canvas_d": "#101218",
+    "card_l": "#ffffff",
+    "card_d": "#171a22",
+    "surface_sub_l": "#f4f6fa",
+    "surface_sub_d": "#1c202a",
+    "border_l": "#e5e8f0",
+    "border_d": "#252936",
+    "divider_l": "#eef0f6",
+    "divider_d": "#212532",
+    "text_l": "#111827",
+    "text_d": "#f3f4f6",
+    "text_sub_l": "#64748b",
+    "text_sub_d": "#94a3b8",
+    "text_muted_l": "#94a3b8",
+    "text_muted_d": "#64748b",
+    "radius_card": 14,
+    "radius_inner": 9,
+}
+
+SCROLLBAR_QSS_LIGHT = (
+    "QScrollBar:vertical { background: transparent; width: 7px; margin: 4px 1px; }"
+    " QScrollBar::handle:vertical { background: #d4d6dd; border-radius: 3px; min-height: 28px; }"
+    " QScrollBar::handle:vertical:hover { background: #aeb2be; }"
+    " QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+    " QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
+    " QScrollBar:horizontal { background: transparent; height: 7px; margin: 1px 4px; }"
+    " QScrollBar::handle:horizontal { background: #d4d6dd; border-radius: 3px; min-width: 28px; }"
+    " QScrollBar::handle:horizontal:hover { background: #aeb2be; }"
+    " QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }"
+    " QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }"
+)
+SCROLLBAR_QSS_DARK = (
+    "QScrollBar:vertical { background: transparent; width: 7px; margin: 4px 1px; }"
+    " QScrollBar::handle:vertical { background: #2d303a; border-radius: 3px; min-height: 28px; }"
+    " QScrollBar::handle:vertical:hover { background: #444957; }"
+    " QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+    " QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
+    " QScrollBar:horizontal { background: transparent; height: 7px; margin: 1px 4px; }"
+    " QScrollBar::handle:horizontal { background: #2d303a; border-radius: 3px; min-width: 28px; }"
+    " QScrollBar::handle:horizontal:hover { background: #444957; }"
+    " QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }"
+    " QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }"
+)
+
 
 class ThemedStyle(QObject):
     def __init__(self, widget):
@@ -498,10 +583,55 @@ def themed_style(widget, light, dark):
     style.apply()
 
 
-def styled_label(parent, text, *, size=13, weight=400, light="#182836", dark="#eef5fa"):
+class SoftElevation(QObject):
+    """Feather-light diffused shadow for floating card depth without visual muddiness."""
+
+    def __init__(self, widget, blur=20, y_offset=3):
+        super().__init__(widget)
+        self._fx = QGraphicsDropShadowEffect(widget)
+        self._fx.setBlurRadius(blur)
+        self._fx.setOffset(0, y_offset)
+        widget.setGraphicsEffect(self._fx)
+        qconfig.themeChangedFinished.connect(self.apply)
+        self.apply()
+
+    def apply(self):
+        self._fx.setColor(QColor(0, 0, 0, 32) if isDarkTheme() else QColor(15, 23, 42, 13))
+
+
+def elevate_card(widget, blur=20, y_offset=3):
+    if not hasattr(widget, "_pianjian_elevation"):
+        widget._pianjian_elevation = SoftElevation(widget, blur=blur, y_offset=y_offset)
+
+
+def style_cta_button(button):
+    """Refined modern cobalt primary button with clean icon spacing and crisp hover."""
+    has_icon = hasattr(button, "icon") and not button.icon().isNull()
+    pad = "padding: 6px 18px 6px 36px;" if has_icon else "padding: 6px 18px;"
+    button.setMinimumHeight(34)
+    themed_style(
+        button,
+        f"PrimaryPushButton {{ background-color: #2563eb; color: #ffffff; border: 1px solid #2563eb;"
+        f" border-radius: 8px; font-weight: 600; {pad} }}"
+        f" PrimaryPushButton:hover {{ background-color: #1d4ed8; border-color: #1d4ed8; }}"
+        f" PrimaryPushButton:pressed {{ background-color: #1e40af; }}"
+        f" PrimaryPushButton:disabled {{ background-color: #cbd5e1; color: #64748b; border-color: #cbd5e1; }}",
+        f"PrimaryPushButton {{ background-color: #3b82f6; color: #ffffff; border: 1px solid #3b82f6;"
+        f" border-radius: 8px; font-weight: 600; {pad} }}"
+        f" PrimaryPushButton:hover {{ background-color: #2563eb; border-color: #2563eb; }}"
+        f" PrimaryPushButton:pressed {{ background-color: #1d4ed8; }}"
+        f" PrimaryPushButton:disabled {{ background-color: #262b38; color: #64748b; border-color: #262b38; }}",
+    )
+
+
+def styled_label(parent, text, *, size=13, weight=400, light=UI["text_l"], dark=UI["text_d"], extra=""):
     label = QLabel(text, parent)
-    themed_style(label, *(f"QLabel {{ color: {color}; font-size: {size}px; font-weight: {weight}; }}"
-                          for color in (light, dark)))
+    tail = f" {extra}" if extra else ""
+    themed_style(
+        label,
+        *(f"QLabel {{ color: {color}; font-size: {size}px; font-weight: {weight}; background: transparent;{tail} }}"
+          for color in (light, dark)),
+    )
     return label
 
 
@@ -511,122 +641,149 @@ def panel_style(widget, name, light, dark):
     themed_style(widget, *(f"#{name} {{ {style} }}" for style in (light, dark)))
 
 
+def make_divider(parent, vertical=False):
+    line = QFrame(parent)
+    if vertical:
+        line.setFixedWidth(1)
+        line.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+    else:
+        line.setFixedHeight(1)
+        line.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+    themed_style(
+        line,
+        f"QFrame {{ background: {UI['divider_l']}; border: 0; }}",
+        f"QFrame {{ background: {UI['divider_d']}; border: 0; }}",
+    )
+    return line
+
+
+def pill_badge(parent, text, *, light_bg=UI["accent_soft_l"], light_fg=UI["accent_text_l"],
+               dark_bg=UI["accent_soft_d"], dark_fg=UI["accent_text_d"]):
+    badge = QLabel(text, parent)
+    badge.setTextFormat(Qt.PlainText)
+    badge.setAlignment(Qt.AlignCenter)
+    themed_style(
+        badge,
+        f"QLabel {{ background: {light_bg}; color: {light_fg}; font-size: 11px; font-weight: 600;"
+        f" border-radius: 10px; padding: 3px 10px; }}",
+        f"QLabel {{ background: {dark_bg}; color: {dark_fg}; font-size: 11px; font-weight: 600;"
+        f" border-radius: 10px; padding: 3px 10px; }}",
+    )
+    return badge
+
+
+def make_context_menu(parent):
+    if RoundMenu is not None:
+        return RoundMenu(parent=parent)
+    menu = QMenu(parent)
+    themed_style(
+        menu,
+        f"QMenu {{ background: #ffffff; color: {UI['text_l']}; border: 1px solid {UI['border_l']}; border-radius: 9px; padding: 5px; }}"
+        f" QMenu::item {{ padding: 6px 16px; border-radius: 6px; }}"
+        f" QMenu::item:selected {{ background: #f1f2f5; color: {UI['text_l']}; }}",
+        f"QMenu {{ background: {UI['card_d']}; color: {UI['text_d']}; border: 1px solid {UI['border_d']}; border-radius: 9px; padding: 5px; }}"
+        f" QMenu::item {{ padding: 6px 16px; border-radius: 6px; }}"
+        f" QMenu::item:selected {{ background: #262933; color: {UI['text_d']}; }}",
+    )
+    return menu
+
+
+def add_menu_action(menu, text, callback, icon=None):
+    if RoundMenu is not None and FluentAction is not None and isinstance(menu, RoundMenu):
+        action = FluentAction(icon, text) if icon is not None else FluentAction(text)
+        action.triggered.connect(callback)
+        menu.addAction(action)
+        return action
+    return menu.addAction(text, callback)
+
+
 def step_badge(parent, number: str, title: str):
-    """A compact step indicator: teal pill with number + bold title beside it."""
     row = QWidget(parent)
     layout = QHBoxLayout(row)
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(8)
-
     badge = QLabel(number, row)
-    badge.setFixedSize(24, 24)
+    badge.setFixedSize(22, 22)
     badge.setAlignment(Qt.AlignCenter)
     themed_style(
         badge,
-        "QLabel { background: #008579; color: #fff; font-size: 11px; font-weight: 700;"
-        " border-radius: 12px; }",
-        "QLabel { background: #00a896; color: #fff; font-size: 11px; font-weight: 700;"
-        " border-radius: 12px; }",
+        "QLabel { background: #18181b; color: #fff; font-size: 11px; font-weight: 700; border-radius: 11px; }",
+        "QLabel { background: #f4f4f5; color: #111215; font-size: 11px; font-weight: 700; border-radius: 11px; }",
     )
-
-    lbl = styled_label(row, title, size=14, weight=600)
     layout.addWidget(badge)
-    layout.addWidget(lbl)
+    layout.addWidget(styled_label(row, title, size=14, weight=600))
     layout.addStretch()
     return row
 
 
-def archive_panel(parent, name):
-    """White/dark card with a 3 px teal top-accent border and rounded corners."""
+def archive_panel(parent, name, *, elevated=True):
+    """Crisp floating surface card with hairline border and feather-light elevation."""
     panel = QWidget(parent)
-    panel.setObjectName(name)
-    panel.setAttribute(Qt.WA_StyledBackground, True)
-    themed_style(
+    panel_style(
         panel,
-        f"#{name} {{ background: #ffffff; border: 1px solid #dce5ed;"
-        f" border-top: 3px solid #008579; border-radius: 12px; }}",
-        f"#{name} {{ background: #1a2532; border: 1px solid #2d3d4d;"
-        f" border-top: 3px solid #00a896; border-radius: 12px; }}",
+        name,
+        f"background: {UI['card_l']}; border: 1px solid {UI['border_l']}; border-radius: {UI['radius_card']}px;",
+        f"background: {UI['card_d']}; border: 1px solid {UI['border_d']}; border-radius: {UI['radius_card']}px;",
     )
+    if elevated:
+        elevate_card(panel, blur=20, y_offset=3)
     body = QVBoxLayout(panel)
-    body.setContentsMargins(16, 14, 16, 14)
+    body.setContentsMargins(18, 14, 18, 14)
     body.setSpacing(10)
     return panel, body
 
 
 class WorkbenchBanner(QWidget):
-    """Compact film-strip masthead drawn at native resolution, with no image dependency."""
+    """Minimalist matte dark header banner with clean typographic focus."""
 
     def __init__(self, parent, title="影视重命名工作台",
                  subtitle="批量识别电影与剧集，先核对新文件名，再改名归档。"):
         super().__init__(parent)
-        self.setFixedHeight(120)
+        self.setMinimumHeight(116)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 16, 28, 16)
+        layout.setContentsMargins(28, 18, 28, 18)
         layout.setSpacing(5)
         layout.addStretch()
-
-        eyebrow = styled_label(self, "P I A N J I A N   /   片鉴", size=11, weight=700,
-                               light="#7ae1d7", dark="#7ae1d7")
-        # letter-spacing approximation via stylesheet
-        eyebrow.setStyleSheet(eyebrow.styleSheet() + " letter-spacing: 1.5px;")
-        layout.addWidget(eyebrow)
-        layout.addWidget(styled_label(self, title, size=28, weight=800,
-                                      light="#f6fbff", dark="#f6fbff"))
+        layout.addWidget(styled_label(self, "PIANJIAN  /  片鉴", size=11, weight=700,
+                                      light="#a1a1aa", dark="#a1a1aa", extra="letter-spacing: 2px;"))
+        layout.addWidget(styled_label(self, title, size=26, weight=800,
+                                      light="#fafafa", dark="#fafafa"))
         layout.addWidget(styled_label(self, subtitle, size=12,
-                                      light="#bacfdc", dark="#bacfdc"))
+                                      light="#a1a1aa", dark="#a1a1aa"))
         layout.addStretch()
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         bounds = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-
         gradient = QLinearGradient(0, 0, self.width(), self.height())
-        gradient.setColorAt(0,    QColor("#0d1e30"))
-        gradient.setColorAt(0.55, QColor("#0f2a3c"))
-        gradient.setColorAt(1,    QColor("#0c3d47"))
+        gradient.setColorAt(0.0, QColor("#141519"))
+        gradient.setColorAt(1.0, QColor("#1e2028"))
         painter.setBrush(gradient)
-        painter.setPen(QPen(QColor("#1e4258"), 1))
-        painter.drawRoundedRect(bounds, 14, 14)
-
-        if self.width() < 570:
-            return
-
-        # decorative film-strip ornament (top-right)
-        painter.save()
-        painter.translate(self.width() - 170, 56)
-        painter.rotate(-10)
-        painter.setBrush(QColor(115, 222, 209, 14))
-        painter.setPen(QPen(QColor(128, 229, 214, 60), 1))
-        painter.drawRoundedRect(QRectF(-116, -38, 268, 76), 9, 9)
-        for x in range(-106, 144, 17):
-            for y in (-31, 25):
-                painter.drawRoundedRect(QRectF(x, y, 9, 6), 2, 2)
-        for x in (-105, -18, 69):
-            painter.drawRoundedRect(QRectF(x, -17, 78, 34), 4, 4)
-        painter.setPen(QPen(QColor("#7ae1d7"), 2.5))
-        painter.drawLine(0, -5, 34, -5)
-        painter.drawLine(0,  5, 22,  5)
-        painter.restore()
+        painter.setPen(QPen(QColor("#2c2f3a"), 1))
+        painter.drawRoundedRect(bounds, UI["radius_card"], UI["radius_card"])
 
 
-def page_heading(parent, title, description):
+def page_heading(parent, title, description, trailing=None):
     heading = QWidget(parent)
-    layout = QVBoxLayout(heading)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(4)
-    label = StrongBodyLabel(title, heading)
-    setCustomStyleSheet(label, "QLabel { font-size: 25px; font-weight: 700; color: #182836; }",
-                        "QLabel { font-size: 25px; font-weight: 700; color: #eff6fa; }")
-    font = label.font()
-    font.setPixelSize(24)
-    font.setBold(True)
-    label.setFont(font)
-    layout.addWidget(label)
-    caption = CaptionLabel(description, heading)
-    caption.setWordWrap(True)
-    layout.addWidget(caption)
+    outer = QHBoxLayout(heading)
+    outer.setContentsMargins(0, 0, 0, 0)
+    outer.setSpacing(12)
+
+    text_col = QVBoxLayout()
+    text_col.setContentsMargins(0, 0, 0, 0)
+    text_col.setSpacing(2)
+    text_col.addWidget(styled_label(heading, title, size=20, weight=700,
+                                    light=UI["text_l"], dark=UI["text_d"]))
+    if description:
+        caption = styled_label(heading, description, size=12, weight=400,
+                               light=UI["text_sub_l"], dark=UI["text_sub_d"])
+        caption.setWordWrap(True)
+        text_col.addWidget(caption)
+    outer.addLayout(text_col, 1)
+
+    if trailing is not None:
+        outer.addWidget(trailing, 0, Qt.AlignVCenter)
     return heading
 
 
@@ -634,9 +791,9 @@ class MainWindow(FluentWindow):
     def __init__(self):
         super().__init__()
         self.setMicaEffectEnabled(False)
-        self.setCustomBackgroundColor('#e9eef3', '#101820')
+        self.setCustomBackgroundColor(UI["window_l"], UI["window_d"])
         self.config = Config()
-        setThemeColor("#008579")
+        setThemeColor(UI["accent_l"])
         self._apply_theme()
         self._updateBackgroundColor()
         qconfig.themeChangedFinished.connect(self._updateBackgroundColor)
@@ -650,7 +807,7 @@ class MainWindow(FluentWindow):
         setTheme({"Dark": Theme.DARK, "Light": Theme.LIGHT}.get(theme, Theme.AUTO))
 
     def _init_navigation(self):
-        self.navigationInterface.setExpandWidth(180)
+        self.navigationInterface.setExpandWidth(188)
         self.home = HomeInterface(self)
         self.settings = SettingsInterface(self)
         self.history = HistoryInterface(self)
@@ -669,9 +826,23 @@ class MainWindow(FluentWindow):
         self.addSubInterface(self.settings, FluentIcon.SETTING, "设置", position=NavigationItemPosition.BOTTOM)
         self.addSubInterface(self.about, FluentIcon.INFO, "关于", position=NavigationItemPosition.BOTTOM)
         self.stackedWidget.setObjectName("renamerPageSurface")
-        setCustomStyleSheet(self.stackedWidget,
-                            "#renamerPageSurface { background-color: #f2f5f8; }",
-                            "#renamerPageSurface { background-color: #151e28; }")
+        setCustomStyleSheet(
+            self.stackedWidget,
+            f"#renamerPageSurface {{ background-color: {UI['canvas_l']}; }}"
+            f" LineEdit, PasswordLineEdit, ComboBox {{ border-radius: 8px; border: 1px solid #e6e9f2; background-color: #f6f8fc; color: #111827; }}"
+            f" LineEdit:hover, PasswordLineEdit:hover, ComboBox:hover {{ border-color: #cbd5e1; background-color: #ffffff; }}"
+            f" LineEdit:focus, PasswordLineEdit:focus {{ border: 1.5px solid #2563eb; background-color: #ffffff; }}"
+            f" PushButton {{ border-radius: 8px; border: 1px solid #e2e6ef; background-color: #ffffff; color: #1e293b; font-weight: 500; }}"
+            f" PushButton:hover {{ background-color: #f8fafc; border-color: #cbd5e1; color: #0f172a; }}"
+            f" PushButton:pressed {{ background-color: #eef2f7; }}",
+            f"#renamerPageSurface {{ background-color: {UI['canvas_d']}; }}"
+            f" LineEdit, PasswordLineEdit, ComboBox {{ border-radius: 8px; border: 1px solid #272c3a; background-color: #13161e; color: #f3f4f6; }}"
+            f" LineEdit:hover, PasswordLineEdit:hover, ComboBox:hover {{ border-color: #3b4256; background-color: #181c26; }}"
+            f" LineEdit:focus, PasswordLineEdit:focus {{ border: 1.5px solid #3b82f6; background-color: #181c26; }}"
+            f" PushButton {{ border-radius: 8px; border: 1px solid #2a2f3e; background-color: #1d212c; color: #e2e8f0; font-weight: 500; }}"
+            f" PushButton:hover {{ background-color: #252a38; border-color: #3b4256; color: #ffffff; }}"
+            f" PushButton:pressed {{ background-color: #171a22; }}",
+        )
 
     def notify(self, level, title, content, parent=None):
         target = parent or self
@@ -723,20 +894,201 @@ class BatchTable(TableWidget):
     class SelectionDelegate(TableItemDelegate):
         def initStyleOption(self, option, index):
             super().initStyleOption(option, index)
-            # Keep keyboard focus in the view without painting native item outlines.
+            # Suppress native focus/selection boxes completely.
             option.state &= ~(QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_HasFocus
                               | QStyle.StateFlag.State_MouseOver)
 
         def _drawBackground(self, painter, option, index):
-            if index.row() in self.selectedRows:
-                painter.setBrush(QColor("#24464a" if isDarkTheme() else "#e8f5f2"))
-            super()._drawBackground(painter, option, index)
+            """Paint clean flat row background + subtle bottom hairline only (no black boxes)."""
+            dark = isDarkTheme()
+            row = index.row()
+            rect = option.rect
+
+            if row in self.selectedRows:
+                bg = QColor("#1b2338" if dark else "#eff5ff")
+                painter.fillRect(rect, bg)
+                if index.column() == 0:
+                    painter.fillRect(
+                        rect.x(), rect.y() + 9, 3, max(0, rect.height() - 18),
+                        QColor(UI["accent_d"] if dark else UI["accent_l"]),
+                    )
+            elif row == getattr(self, "hoverRow", -1):
+                painter.fillRect(rect, QColor("#1b1f29" if dark else "#f7f9fc"))
+            else:
+                bg_role = index.data(Qt.BackgroundRole)
+                if bg_role is not None:
+                    painter.fillRect(rect, bg_role)
+                else:
+                    painter.fillRect(rect, QColor(UI["card_d"] if dark else UI["card_l"]))
+
+            # Clean subtle horizontal hairline divider at the bottom of each row
+            painter.save()
+            painter.setPen(QPen(QColor(UI["divider_d"] if dark else UI["divider_l"]), 1))
+            painter.drawLine(rect.left(), rect.bottom(), rect.right(), rect.bottom())
+            painter.restore()
+
+        def sizeHint(self, option, index):
+            table = self.parent()
+            modes = getattr(table, "_column_modes", {})
+            mode = modes.get(index.column())
+            text = str(index.data(Qt.DisplayRole) or "").strip()
+
+            if mode in ("wrap_muted", "wrap_primary"):
+                col_w = table.columnWidth(index.column()) if hasattr(table, "columnWidth") else 260
+                avail_w = max(140, col_w - 24)
+                f = QFont(option.font)
+                if mode == "wrap_primary":
+                    f.setWeight(QFont.DemiBold)
+                fm = option.fontMetrics if mode == "wrap_muted" else QFontMetrics_from(f)
+                flags = Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap | Qt.TextWrapAnywhere
+                bound = fm.boundingRect(QRect(0, 0, avail_w, 2000), flags, text or " ")
+                return QSize(col_w, max(48, bound.height() + 20))
+
+            base = super().sizeHint(option, index)
+            if mode in ("episode", "tag", "kind"):
+                if text:
+                    w = option.fontMetrics.horizontalAdvance(text) + 28
+                    return QSize(max(base.width(), w), max(46, base.height()))
+            elif mode == "status":
+                if text:
+                    w = option.fontMetrics.horizontalAdvance(text) + 34
+                    return QSize(max(base.width(), w), max(46, base.height()))
+            return QSize(base.width(), max(44, base.height()))
+
+        @staticmethod
+        def _status_dot_and_text(label, dark):
+            if label.startswith("已改名"):
+                return ("#22c55e" if dark else "#16a34a"), ("#d4d4d8" if dark else "#27272a")
+            if label in ("命名冲突", "部分撤销"):
+                return ("#f59e0b" if dark else "#d97706"), ("#fbbf24" if dark else "#b45309")
+            if label == "预览失败":
+                return ("#f43f5e" if dark else "#e11d48"), ("#fda4af" if dark else "#be123c")
+            return ("#22c55e" if dark else "#22c55e") if label == "待改名" else ("#71717a", "#71717a")[0], (
+                "#a1a1aa" if dark else "#52525b"
+            )
+
+        def paint(self, painter, option, index):
+            table = self.parent()
+            modes = getattr(table, "_column_modes", {})
+            mode = modes.get(index.column())
+            text = str(index.data(Qt.DisplayRole) or "").strip()
+            is_span = hasattr(table, "columnSpan") and table.columnSpan(index.row(), index.column()) > 1
+
+            painter.save()
+            painter.setRenderHint(QPainter.Antialiasing)
+            self._drawBackground(painter, option, index)
+
+            rect = option.rect
+            dark = isDarkTheme()
+
+            if is_span or not mode:
+                fg = index.data(Qt.ForegroundRole)
+                painter.setPen(fg.color() if hasattr(fg, "color") else QColor(UI["text_d"] if dark else UI["text_l"]))
+                f = index.data(Qt.FontRole)
+                if isinstance(f, QFont):
+                    painter.setFont(f)
+                elided = painter.fontMetrics().elidedText(text, Qt.ElideRight, max(10, rect.width() - 20))
+                painter.drawText(rect.adjusted(12, 0, -12, 0), Qt.AlignLeft | Qt.AlignVCenter, elided)
+                painter.restore()
+                return
+
+            if not text:
+                painter.restore()
+                return
+
+            if mode in ("wrap_muted", "wrap_primary"):
+                f = QFont(option.font)
+                if mode == "wrap_primary":
+                    f.setWeight(QFont.DemiBold)
+                    painter.setPen(QColor(UI["text_d"] if dark else UI["text_l"]))
+                else:
+                    painter.setPen(QColor("#9ea4b0" if dark else "#5f6572"))
+                painter.setFont(f)
+                flags = Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap | Qt.TextWrapAnywhere
+                painter.drawText(rect.adjusted(12, 8, -12, -8), flags, text)
+                painter.restore()
+                return
+
+            if mode == "muted_text":
+                painter.setPen(QColor("#969ca8" if dark else "#666b77"))
+                elided = painter.fontMetrics().elidedText(text, Qt.ElideRight, max(10, rect.width() - 20))
+                painter.drawText(rect.adjusted(12, 0, -12, 0), Qt.AlignLeft | Qt.AlignVCenter, elided)
+                painter.restore()
+                return
+
+            if mode == "primary_text":
+                f = QFont(option.font)
+                f.setWeight(QFont.DemiBold)
+                painter.setFont(f)
+                painter.setPen(QColor(UI["text_d"] if dark else UI["text_l"]))
+                elided = painter.fontMetrics().elidedText(text, Qt.ElideRight, max(10, rect.width() - 20))
+                painter.drawText(rect.adjusted(12, 0, -12, 0), Qt.AlignLeft | Qt.AlignVCenter, elided)
+                painter.restore()
+                return
+
+            if mode == "status":
+                dot_hex, fg_hex = self._status_dot_and_text(text, dark)
+                f = QFont(option.font)
+                f.setPixelSize(12)
+                f.setWeight(QFont.Medium)
+                painter.setFont(f)
+                cy = rect.y() + rect.height() / 2.0
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(dot_hex))
+                painter.drawEllipse(QPointF(rect.x() + 14.0, cy), 3.4, 3.4)
+                painter.setPen(QColor(fg_hex))
+                avail = max(12, rect.width() - 30)
+                elided = painter.fontMetrics().elidedText(text, Qt.ElideRight, avail)
+                painter.drawText(QRectF(rect.x() + 24, rect.y(), avail, rect.height()),
+                                 Qt.AlignLeft | Qt.AlignVCenter, elided)
+                painter.restore()
+                return
+
+            # Understated monochrome micro-pills for metadata (episode / source / codec / audio / kind)
+            f = QFont(option.font)
+            f.setPixelSize(11)
+            f.setWeight(QFont.DemiBold if mode == "episode" else QFont.Medium)
+            painter.setFont(f)
+            fm = painter.fontMetrics()
+
+            if mode == "episode":
+                bg, fg, border = (("#172554", "#93c5fd", "#1e3a8a") if dark else ("#eff6ff", "#1d4ed8", "#dbeafe"))
+            else:
+                bg, fg, border = (("#1e222d", "#cbd5e1", "#2c3242") if dark else ("#f3f5f9", "#475569", "#e5e9f2"))
+
+            pad_x = 8
+            max_pill_w = max(24, rect.width() - 10)
+            elided = fm.elidedText(text, Qt.ElideRight, max(10, max_pill_w - pad_x * 2))
+            pill_w = min(max_pill_w, fm.horizontalAdvance(elided) + pad_x * 2)
+            pill_h = 22
+            px = rect.x() + (rect.width() - pill_w) / 2.0
+            py = rect.y() + (rect.height() - pill_h) / 2.0
+
+            painter.setBrush(QColor(bg))
+            painter.setPen(QPen(QColor(border), 1))
+            painter.drawRoundedRect(QRectF(px, py, pill_w, pill_h), 5, 5)
+            painter.setPen(QColor(fg))
+            painter.drawText(QRectF(px, py, pill_w, pill_h), Qt.AlignCenter, elided)
+            painter.restore()
 
     def __init__(self, parent):
         super().__init__(parent)
+        self._column_modes = {}
         self.setItemDelegate(self.SelectionDelegate(self))
-        # QFluentWidgets normally syncs its row cache on mouse release.
         self.selectionModel().selectionChanged.connect(lambda *_: self.updateSelectedRows())
+        self.horizontalHeader().sectionResized.connect(self._on_section_resized)
+
+    def set_column_modes(self, modes):
+        self._column_modes = dict(modes)
+
+    def _on_section_resized(self, *_):
+        if any(m in ("wrap_muted", "wrap_primary") for m in self._column_modes.values()):
+            self.resizeRowsToContents()
+
+
+def QFontMetrics_from(font):
+    from PySide6.QtGui import QFontMetrics
+    return QFontMetrics(font)
 
 
 class HomeInterface(QWidget):
@@ -763,137 +1115,151 @@ class HomeInterface(QWidget):
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 12, 20, 12)
-        layout.setSpacing(8)
-        layout.addWidget(styled_label(self, "影视重命名工作台", size=21, weight=700))
+        layout.setContentsMargins(20, 14, 20, 14)
+        layout.setSpacing(10)
 
-        self._import_card = QWidget(self)
-        self._style_import_card(False)
-        tb_row = QHBoxLayout(self._import_card)
-        tb_row.setContentsMargins(12, 7, 12, 7)
-        tb_row.addWidget(styled_label(self._import_card, "素材", size=12, weight=600))
-        tb_row.setSpacing(8)
-        toolbar = self._import_card
-        self.folder_edit = LineEdit(toolbar)
-        self.folder_edit.setPlaceholderText("拖入视频或文件夹，或在这里输入路径")
-        tb_row.addWidget(self.folder_edit, 1)
-        browse_btn = PushButton(FluentIcon.FOLDER, "选择文件夹", toolbar)
-        browse_btn.clicked.connect(self._on_select_folder)
-        files_btn = PushButton(FluentIcon.DOCUMENT, "选择文件", toolbar)
-        files_btn.clicked.connect(self._on_select_files)
-        self.refresh_btn = PushButton(FluentIcon.SYNC, "刷新", toolbar)
+        self.refresh_btn = PushButton(FluentIcon.SYNC, "刷新", self)
         self.refresh_btn.clicked.connect(self._refresh_batch)
-        self.preview_btn = PushButton(FluentIcon.VIEW, "预览", toolbar)
-        self.preview_btn.setToolTip("重新计算新文件名，不改动文件")
+        self.preview_btn = PushButton(FluentIcon.VIEW, "重新预览", self)
+        self.preview_btn.setToolTip("重新计算新文件名，不改动磁盘文件")
         self.preview_btn.clicked.connect(self._on_preview)
-        self.apply_btn = PrimaryPushButton(FluentIcon.EDIT, "执行重命名", toolbar)
-        self.apply_btn.setMinimumWidth(120)
+        self.apply_btn = PrimaryPushButton(FluentIcon.EDIT, "改名并归档", self)
+        self.apply_btn.setMinimumWidth(142)
+        style_cta_button(self.apply_btn)
         self.apply_btn.clicked.connect(self._on_apply)
-        self.undo_btn = PushButton(FluentIcon.RETURN, "撤销", toolbar)
+        self.undo_btn = PushButton(FluentIcon.RETURN, "撤销", self)
         self.undo_btn.clicked.connect(self._on_undo)
-        self.cancel_btn = PushButton("取消", toolbar)
+        self.cancel_btn = PushButton("取消", self)
         self.cancel_btn.hide()
         self.cancel_btn.clicked.connect(lambda: self._cancel_batch(user=True))
 
-        for btn in (browse_btn, files_btn):
-            tb_row.addWidget(btn)
-        layout.addWidget(self._import_card)
+        # ── 极简紧凑顶栏（素材路径 + 参数微调，把 80% 高度让给归档预览） ──
+        self._import_card = QWidget(self)
+        self._style_import_card(False)
+        elevate_card(self._import_card, blur=18, y_offset=2)
+        self._apply_proxy()
+        deck_layout = QVBoxLayout(self._import_card)
+        deck_layout.setContentsMargins(14, 10, 14, 10)
+        deck_layout.setSpacing(8)
 
-        fields_card = QWidget(self)
-        panel_style(fields_card, "workbenchFields",
-                    "background: #fff; border: 1px solid #dce5ed; border-radius: 12px;",
-                    "background: #1a2532; border: 1px solid #2d3d4d; border-radius: 12px;")
-        fc_layout = QHBoxLayout(fields_card)
-        fc_layout.setContentsMargins(14, 10, 14, 12)
+        # 第 1 行：路径输入 + 选择文件夹/文件
+        path_row = QHBoxLayout()
+        path_row.setSpacing(8)
+        path_icon = IconWidget(FluentIcon.FOLDER, self._import_card)
+        path_icon.setFixedSize(15, 15)
+        path_row.addWidget(path_icon)
+        self.folder_edit = LineEdit(self._import_card)
+        self.folder_edit.setPlaceholderText("拖入视频或文件夹，或在此输入目录路径…")
+        self.folder_edit.setClearButtonEnabled(True)
+        path_row.addWidget(self.folder_edit, 1)
+        browse_btn = PushButton(FluentIcon.FOLDER, "选择文件夹", self._import_card)
+        browse_btn.clicked.connect(self._on_select_folder)
+        files_btn = PushButton(FluentIcon.DOCUMENT, "选择文件", self._import_card)
+        files_btn.clicked.connect(self._on_select_files)
+        path_row.addWidget(browse_btn)
+        path_row.addWidget(files_btn)
+        deck_layout.addLayout(path_row)
+
+        # 第 2 行：轻量单行参数微调 + TMDB 搜索
+        fc_layout = QHBoxLayout()
+        fc_layout.setContentsMargins(0, 0, 0, 0)
         fc_layout.setSpacing(8)
-        fc_layout.setAlignment(Qt.AlignBottom)
 
-        self.name_edit = LineEdit(fields_card)
-        self.name_edit.setPlaceholderText("自动识别，可手动修正")
-        self.year_edit = LineEdit(fields_card)
-        self.year_edit.setPlaceholderText("2024")
-        self.year_edit.setFixedWidth(66)
-        self.season_spin = LineEdit(fields_card)
-        self.season_spin.setPlaceholderText("0")
-        self.season_spin.setFixedWidth(62)
-        self.offset_spin = LineEdit(fields_card)
-        self.offset_spin.setPlaceholderText("0")
-        self.offset_spin.setFixedWidth(76)
-        self.suffix_edit = LineEdit(fields_card)
-        self.suffix_edit.setPlaceholderText("-SQFY")
+        self.name_edit = LineEdit(self._import_card)
+        self.name_edit.setMinimumWidth(150)
+        self.name_edit.setPlaceholderText("影视名称（自动识别）")
+        self.year_edit = LineEdit(self._import_card)
+        self.year_edit.setPlaceholderText("年份")
+        self.year_edit.setFixedWidth(68)
+        self.season_spin = LineEdit(self._import_card)
+        self.season_spin.setPlaceholderText("季数")
+        self.season_spin.setFixedWidth(58)
+        self.offset_spin = LineEdit(self._import_card)
+        self.offset_spin.setPlaceholderText("偏移")
+        self.offset_spin.setFixedWidth(58)
+        self.suffix_edit = LineEdit(self._import_card)
+        self.suffix_edit.setMinimumWidth(84)
+        self.suffix_edit.setPlaceholderText("发布组")
         self.suffix_edit.setToolTip("替换原发布组；留空保留原发布组")
         self.suffix_edit.setText(self.win.config.get("suffix"))
         self.suffix_edit.editingFinished.connect(self._on_suffix_saved)
-        self.search_btn = PushButton(FluentIcon.SEARCH, "搜索TMDB", fields_card)
-        self.search_btn.setMinimumWidth(102)
-        self.batch_btn = PushButton("批量搜索", fields_card)
-        self.batch_btn.setFixedWidth(80)
+        self.search_btn = PushButton(FluentIcon.SEARCH, "搜索TMDB", self._import_card)
+        self.search_btn.setMinimumWidth(100)
+        self.batch_btn = PushButton("批量搜索", self._import_card)
+        self.batch_btn.setMinimumWidth(80)
         self.search_btn.clicked.connect(self._on_search_tmdb)
         self.batch_btn.clicked.connect(self._on_batch_search)
 
-        for label, field, stretch in (("影视名称", self.name_edit, 3), ("年份", self.year_edit, 0),
-                                      ("季数", self.season_spin, 0), ("集数偏移", self.offset_spin, 0),
-                                      ("发布组", self.suffix_edit, 1)):
-            column = QVBoxLayout()
-            column.setSpacing(5)
-            caption = styled_label(fields_card, label, size=11, weight=600,
-                                   light="#506779", dark="#a7b9ca")
-            caption.setBuddy(field)
-            column.addWidget(caption)
-            column.addWidget(field)
-            fc_layout.addLayout(column, stretch)
-        fc_layout.addWidget(self.search_btn, 0, Qt.AlignBottom)
-        fc_layout.addWidget(self.batch_btn, 0, Qt.AlignBottom)
-        layout.addWidget(fields_card)
+        fc_layout.addWidget(self.name_edit, 4)
+        fc_layout.addWidget(self.year_edit)
+        fc_layout.addWidget(self.season_spin)
+        fc_layout.addWidget(self.offset_spin)
+        fc_layout.addWidget(self.suffix_edit, 1)
+        v_div = make_divider(self._import_card, vertical=True)
+        v_div.setFixedHeight(26)
+        fc_layout.addWidget(v_div)
+        fc_layout.addWidget(self.search_btn)
+        fc_layout.addWidget(self.batch_btn)
+        deck_layout.addLayout(fc_layout)
+        layout.addWidget(self._import_card)
 
-        results = QWidget(self)
-        panel_style(results, "workbenchResults",
-                    "background: #fff; border: 1px solid #dce5ed; border-radius: 12px;",
-                    "background: #1a2532; border: 1px solid #2d3d4d; border-radius: 12px;")
-        preview_layout = QVBoxLayout(results)
-        preview_layout.setContentsMargins(10, 8, 10, 8)
-        preview_layout.setSpacing(6)
+        # ── 主舞台：归档预览卡片（左完整原名 | 中元数据标签 | 右完整新名） ──
+        results, preview_layout = archive_panel(self, "workbenchResults")
+        preview_layout.setContentsMargins(14, 12, 14, 10)
+        preview_layout.setSpacing(8)
+
         preview_tools = QHBoxLayout()
-        preview_tools.addWidget(styled_label(results, "归档预览", size=17, weight=700))
-        self.row_count = styled_label(results, "0 个文件", size=11, weight=600,
-                                      light="#00756b", dark="#81ddd0")
+        preview_tools.setSpacing(8)
+        preview_tools.addWidget(styled_label(results, "归档预览", size=15, weight=700))
+        self.row_count = pill_badge(results, "0 个文件")
         preview_tools.addWidget(self.row_count)
         preview_tools.addStretch()
         preview_tools.addWidget(self.refresh_btn)
         preview_tools.addWidget(self.preview_btn)
         preview_layout.addLayout(preview_tools)
 
-        self.progress = QProgressBar(self)
+        self.progress = QProgressBar(results)
         self.progress.setTextVisible(False)
         self.progress.setFixedHeight(3)
-        themed_style(self.progress,
-                     "QProgressBar { background: #e3ecf2; border: 0; border-radius: 1px; }"
-                     " QProgressBar::chunk { background: #008579; border-radius: 1px; }",
-                     "QProgressBar { background: #22303e; border: 0; border-radius: 1px; }"
-                     " QProgressBar::chunk { background: #00a896; border-radius: 1px; }")
+        themed_style(
+            self.progress,
+            "QProgressBar { background: #e8edf5; border: 0; border-radius: 1px; }"
+            " QProgressBar::chunk { background: #2563eb; border-radius: 1px; }",
+            "QProgressBar { background: #222736; border: 0; border-radius: 1px; }"
+            " QProgressBar::chunk { background: #3b82f6; border-radius: 1px; }",
+        )
         self.progress.hide()
         preview_layout.addWidget(self.progress)
 
-        # ── 表格 ───────────────────────────────────────────────────
-        self.table = BatchTable(self)
+        # ── 核心预览表（左右完整换行文件名，中间紧凑元数据微标签，无黑框） ──
+        self.table = BatchTable(results)
         self.table.setColumnCount(7)
-        self.table.setAlternatingRowColors(True)
+        self.table.set_column_modes({
+            0: "wrap_muted",
+            1: "episode",
+            2: "tag",
+            3: "tag",
+            4: "tag",
+            5: "wrap_primary",
+            6: "status",
+        })
+        self.table.setAlternatingRowColors(False)
         self.table.setShowGrid(False)
-        self.table.verticalHeader().setDefaultSectionSize(38)
-        self.table.setHorizontalHeaderLabels(["原文件名", "集数", "来源", "视频编码", "音频", "新文件名", "改名进度"])
+        self.table.setWordWrap(True)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(52)
+        self.table.setHorizontalHeaderLabels(["原文件名", "集数", "来源", "编码", "音频", "新文件名", "状态"])
         header = self.table.horizontalHeader()
-        header.setFixedHeight(35)
-        themed_style(self.table.verticalHeader(),
-                     "QHeaderView, QHeaderView::section { background: #f4f7f9; color: #526779; border: 0; }",
-                     "QHeaderView, QHeaderView::section { background: #1e2b39; color: #a7b9ca; border: 0; }")
-        header.setMinimumSectionSize(50)
-        themed_style(header,
-                     "QHeaderView::section { background: #f4f7f9; color: #6b7f8e; border: 0;"
-                     " border-bottom: 1px solid #dde4ea; font-size: 12px; font-weight: 600;"
-                     " padding-left: 8px; }",
-                     "QHeaderView::section { background: #1e2b39; color: #8fa0b0; border: 0;"
-                     " border-bottom: 1px solid #2d3d4d; font-size: 12px; font-weight: 600;"
-                     " padding-left: 8px; }")
+        header.setFixedHeight(34)
+        header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        header.setMinimumSectionSize(46)
+        themed_style(
+            header,
+            f"QHeaderView::section {{ background: {UI['surface_sub_l']}; color: {UI['text_sub_l']}; border: 0;"
+            f" border-bottom: 1px solid {UI['border_l']}; font-size: 11px; font-weight: 600; padding-left: 12px; }}",
+            f"QHeaderView::section {{ background: {UI['surface_sub_d']}; color: {UI['text_sub_d']}; border: 0;"
+            f" border-bottom: 1px solid {UI['border_d']}; font-size: 11px; font-weight: 600; padding-left: 12px; }}",
+        )
         header.setSectionResizeMode(0, QHeaderView.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
@@ -906,34 +1272,68 @@ class HomeInterface(QWidget):
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
         self.table.cellDoubleClicked.connect(self._preview_single_video)
-        themed_style(self.table,
-                     "QTableView { background: #ffffff; border: 1px solid #e0e6ec; outline: 0;"
-                     " border-radius: 8px; alternate-background-color: #f4f7fa; selection-background-color: transparent; }"
-                     " QTableView::item { padding-left: 8px; border: 0; }",
-                     "QTableView { background: #151e28; border: 1px solid #2d3d4d; outline: 0;"
-                     " border-radius: 8px; alternate-background-color: #1b2735; selection-background-color: transparent; }"
-                     " QTableView::item { padding-left: 8px; border: 0; }"
-                     " QTableCornerButton::section { background: #1e2b39; border: 0; }")
+        themed_style(
+            self.table,
+            f"QTableView {{ background: {UI['card_l']}; border: 1px solid {UI['border_l']}; outline: 0;"
+            f" border-radius: {UI['radius_inner']}px; selection-background-color: transparent; }}"
+            f" QTableView::item {{ border: 0; }}" + SCROLLBAR_QSS_LIGHT,
+            f"QTableView {{ background: {UI['card_d']}; border: 1px solid {UI['border_d']}; outline: 0;"
+            f" border-radius: {UI['radius_inner']}px; selection-background-color: transparent; }}"
+            f" QTableView::item {{ border: 0; }}" + SCROLLBAR_QSS_DARK,
+        )
 
-        # stacked: table + empty state
-        stack_widget = QWidget(self)
+        # stacked: table + clean minimal empty state
+        stack_widget = QWidget(results)
         body = QStackedLayout(stack_widget)
         body.addWidget(self.table)
 
-        empty = QWidget(self)
+        empty = QWidget(results)
+        panel_style(
+            empty, "workbenchEmpty",
+            f"background: {UI['surface_sub_l']}; border: 1px dashed #d5d8e0; border-radius: {UI['radius_inner']}px;",
+            f"background: {UI['canvas_d']}; border: 1px dashed #2c303c; border-radius: {UI['radius_inner']}px;",
+        )
         empty_layout = QVBoxLayout(empty)
-        empty_layout.setSpacing(6)
+        empty_layout.setSpacing(10)
         empty_layout.addStretch()
-        marker = styled_label(empty, "▷", size=22, weight=600, light="#00786d", dark="#83e0d3")
-        marker.setFixedSize(40, 40)
-        marker.setAlignment(Qt.AlignCenter)
-        panel_style(marker, "emptyMarker",
-                    "font-size: 22px; color: #00786d; background: #e5f5f2; border-radius: 11px;",
-                    "font-size: 22px; color: #83e0d3; background: #223f45; border-radius: 11px;")
-        empty_layout.addWidget(marker, 0, Qt.AlignHCenter)
-        empty_layout.addWidget(styled_label(empty, "暂无文件", size=15, weight=600), 0, Qt.AlignHCenter)
-        empty_layout.addWidget(styled_label(empty, "拖入视频或文件夹，或使用上方按钮选择。",
-                                            size=12, light="#6b7f8e", dark="#8fa0b0"), 0, Qt.AlignHCenter)
+
+        marker_outer = QWidget(empty)
+        marker_outer.setFixedSize(56, 56)
+        panel_style(
+            marker_outer, "emptyMarkerOuter",
+            f"background: #ffffff; border: 1px solid {UI['border_l']}; border-radius: 14px;",
+            f"background: {UI['card_d']}; border: 1px solid {UI['border_d']}; border-radius: 14px;",
+        )
+        mo_layout = QHBoxLayout(marker_outer)
+        mo_layout.setContentsMargins(0, 0, 0, 0)
+        marker_icon = IconWidget(FluentIcon.VIDEO, marker_outer)
+        marker_icon.setFixedSize(24, 24)
+        mo_layout.addWidget(marker_icon, 0, Qt.AlignCenter)
+        empty_layout.addWidget(marker_outer, 0, Qt.AlignHCenter)
+
+        empty_layout.addWidget(styled_label(empty, "拖入视频文件或文件夹开始整理", size=15, weight=700), 0, Qt.AlignHCenter)
+        empty_layout.addWidget(styled_label(empty, "自动识别片名、季集、分辨率与音视频编码，支持同名字幕联动",
+                                            size=12, light=UI["text_sub_l"], dark=UI["text_sub_d"]), 0, Qt.AlignHCenter)
+
+        empty_btns = QHBoxLayout()
+        empty_btns.setSpacing(10)
+        empty_btns.addStretch()
+        e_folder = PrimaryPushButton(FluentIcon.FOLDER, "选择文件夹", empty)
+        e_folder.setMinimumWidth(136)
+        style_cta_button(e_folder)
+        e_folder.clicked.connect(self._on_select_folder)
+        e_files = PushButton(FluentIcon.DOCUMENT, "选择视频文件", empty)
+        e_files.setMinimumHeight(34)
+        e_files.setMinimumWidth(136)
+        e_files.clicked.connect(self._on_select_files)
+        empty_btns.addWidget(e_folder)
+        empty_btns.addWidget(e_files)
+        empty_btns.addStretch()
+        empty_layout.addSpacing(4)
+        empty_layout.addLayout(empty_btns)
+        empty_layout.addSpacing(4)
+        empty_layout.addWidget(styled_label(empty, "支持 MKV · MP4 · AVI · TS · M2TS · MOV · WEBM",
+                                            size=11, light=UI["text_muted_l"], dark=UI["text_muted_d"]), 0, Qt.AlignHCenter)
         empty_layout.addStretch()
         body.addWidget(empty)
 
@@ -947,19 +1347,29 @@ class HomeInterface(QWidget):
         sync_preview()
 
         preview_layout.addWidget(stack_widget, 1)
-        preview_layout.addWidget(styled_label(results, "双击查看完整内容 · 右键编辑或调整集数",
-                                             size=11, light="#506779", dark="#a7b9ca"))
+        preview_layout.addWidget(styled_label(results, "双击单元格复制或查看详情 · 右键可单条编辑或批量调整季集",
+                                             size=11, light=UI["text_muted_l"], dark=UI["text_muted_d"]))
         layout.addWidget(results, 1)
 
+        # ── 极简底部状态与执行栏 ───────────────────────────────────
         status_bar = QWidget(self)
-        panel_style(status_bar, "workbenchStatus",
-                    "background: #e7eef4; border: 1px solid #dce5ed; border-radius: 10px;",
-                    "background: #1b2937; border: 1px solid #2d3d4d; border-radius: 10px;")
+        panel_style(
+            status_bar, "workbenchStatus",
+            f"background: {UI['card_l']}; border: 1px solid {UI['border_l']}; border-radius: {UI['radius_card']}px;",
+            f"background: {UI['card_d']}; border: 1px solid {UI['border_d']}; border-radius: {UI['radius_card']}px;",
+        )
+        elevate_card(status_bar, blur=16, y_offset=2)
         sb_row = QHBoxLayout(status_bar)
-        sb_row.setContentsMargins(12, 7, 10, 7)
-        sb_row.setSpacing(8)
-        sb_row.addWidget(styled_label(status_bar, "状态", size=12, weight=600))
-        self.status_label = styled_label(status_bar, "就绪", size=12, light="#456074", dark="#a7b9ca")
+        sb_row.setContentsMargins(16, 9, 14, 9)
+        sb_row.setSpacing(10)
+        status_dot = QWidget(status_bar)
+        status_dot.setFixedSize(7, 7)
+        panel_style(status_dot, "statusDot",
+                    "background: #22c55e; border-radius: 3px;",
+                    "background: #22c55e; border-radius: 3px;")
+        sb_row.addWidget(status_dot, 0, Qt.AlignVCenter)
+        self.status_label = styled_label(status_bar, "就绪", size=12,
+                                         light=UI["text_sub_l"], dark=UI["text_sub_d"])
         self.status_label.setTextFormat(Qt.PlainText)
         self.status_label.setWordWrap(True)
         self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -974,19 +1384,13 @@ class HomeInterface(QWidget):
         self.setAcceptDrops(True)
 
     def _style_import_card(self, dragging):
-        panel_style(self._import_card, "importPanel",
-                    "background: #e9f8f5; border: 1px dashed #008579; border-radius: 8px;" if dragging else
-                    "background: #ffffff; border: 1px solid #e0e6ec; border-radius: 8px;",
-                    "background: #203c42; border: 1px dashed #61cabd; border-radius: 8px;" if dragging else
-                    "background: #1a2532; border: 1px solid #2d3d4d; border-radius: 8px;")
-
-        cfg = self.win.config
-        if cfg.get("proxy_enabled"):
-            os.environ["HTTP_PROXY"] = "http://" + cfg.get("proxy_host")
-            os.environ["HTTPS_PROXY"] = "http://" + cfg.get("proxy_host")
-        else:
-            os.environ.pop("HTTP_PROXY", None)
-            os.environ.pop("HTTPS_PROXY", None)
+        panel_style(
+            self._import_card, "importPanel",
+            f"background: #eff6ff; border: 1.5px dashed #2563eb; border-radius: {UI['radius_card']}px;" if dragging else
+            f"background: {UI['card_l']}; border: 1px solid {UI['border_l']}; border-radius: {UI['radius_card']}px;",
+            f"background: #16223c; border: 1.5px dashed #3b82f6; border-radius: {UI['radius_card']}px;" if dragging else
+            f"background: {UI['card_d']}; border: 1px solid {UI['border_d']}; border-radius: {UI['radius_card']}px;",
+        )
 
     def _apply_proxy(self):
         cfg = self.win.config
@@ -1274,6 +1678,7 @@ class HomeInterface(QWidget):
             elif label == "预览失败":
                 status.setForeground(QColor("#c0392b" if not dark else "#ff9da8"))
             self.table.setItem(row, 6, status)
+        self.table.resizeRowsToContents()
 
     def _control_values(self):
         return tuple(editor.text().strip() for editor in (self.name_edit, self.year_edit, self.season_spin,
@@ -1601,15 +2006,16 @@ class HomeInterface(QWidget):
         rows = self._selected_rows()
         if not rows:
             return
-        menu = QMenu(self)
+        menu = make_context_menu(self)
         if len(rows) == 1:
-            menu.addAction("编辑文件信息", lambda: self._edit_video(rows[0]))
-            menu.addAction("单独搜索TMDB", lambda: self._search_single_video(rows[0]))
-            menu.addAction("单独预览", lambda: self._preview_single_video(rows[0]))
-        menu.addAction("批量设置季数", lambda: self._batch_set_season(rows))
-        menu.addAction("批量设置集数偏移", lambda: self._batch_set_offset(rows))
-        menu.addAction("目标映射 (E?→E?)", lambda: self._batch_map_offset(rows))
-        menu.addAction("重置选中偏移", lambda: self._reset_offset(rows))
+            add_menu_action(menu, "编辑文件信息", lambda: self._edit_video(rows[0]), FluentIcon.EDIT)
+            add_menu_action(menu, "单独搜索 TMDB", lambda: self._search_single_video(rows[0]), FluentIcon.SEARCH)
+            add_menu_action(menu, "查看完整内容", lambda: self._preview_single_video(rows[0]), FluentIcon.VIEW)
+            menu.addSeparator()
+        add_menu_action(menu, "批量设置季数", lambda: self._batch_set_season(rows), FluentIcon.FILTER)
+        add_menu_action(menu, "批量设置集数偏移", lambda: self._batch_set_offset(rows), FluentIcon.EDIT)
+        add_menu_action(menu, "目标映射 (E?→E?)", lambda: self._batch_map_offset(rows), FluentIcon.SYNC)
+        add_menu_action(menu, "重置选中偏移", lambda: self._reset_offset(rows), FluentIcon.RETURN)
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def _edit_video(self, row):
@@ -1722,8 +2128,8 @@ class HomeInterface(QWidget):
         field.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
         setCustomStyleSheet(
             field,
-            "QPlainTextEdit#previewFilename { background: #f0f5fa; color: #172332; border: 1px solid #d6e1eb; border-radius: 8px; padding: 8px; }",
-            "QPlainTextEdit#previewFilename { background: #202631; color: #edf1f7; border: 1px solid #3b495a; border-radius: 8px; padding: 8px; }",
+            f"QPlainTextEdit#previewFilename {{ background: {UI['surface_sub_l']}; color: {UI['text_l']}; border: 1px solid {UI['border_l']}; border-radius: 8px; padding: 10px; }}",
+            f"QPlainTextEdit#previewFilename {{ background: {UI['surface_sub_d']}; color: {UI['text_d']}; border: 1px solid {UI['border_d']}; border-radius: 8px; padding: 10px; }}",
         )
         field.setPlainText(text)
         dialog.viewLayout.addWidget(field)
@@ -1821,32 +2227,85 @@ class SettingsInterface(QWidget):
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 16)
+        layout.setContentsMargins(24, 16, 24, 14)
         layout.setSpacing(12)
 
-        layout.addWidget(page_heading(self, "设置", "调整命名模板、媒体识别和应用外观"))
-        scroll = ScrollArea(self)
-        content = QWidget()
-        sections = QVBoxLayout(content)
-        sections.setContentsMargins(0, 0, 10, 2)
-        sections.setSpacing(10)
-        cards = {}
+        # ── 顶部页头 + 现代分段胶囊切换条 ───────────────────────────
+        seg_shell = QWidget(self)
+        panel_style(
+            seg_shell, "settingsSegShell",
+            "background: #e9edf5; border: 1px solid #dfe4ef; border-radius: 10px;",
+            "background: #171b24; border: 1px solid #252a38; border-radius: 10px;",
+        )
+        seg_row = QHBoxLayout(seg_shell)
+        seg_row.setContentsMargins(4, 4, 4, 4)
+        seg_row.setSpacing(4)
+        self._tab_buttons = []
 
-        def section(title, icon, subtitle):
-            outer = QWidget(content)
-            panel_style(outer, f"settingsSection{len(cards)}",
-                        "background: #fff; border: 1px solid #dce5ed; border-radius: 10px;",
-                        "background: #1a2532; border: 1px solid #2d3d4d; border-radius: 10px;")
+        layout.addWidget(page_heading(
+            self, "设置", "配置命名规则、TMDB 匹配、媒体分析引擎与应用外观", trailing=seg_shell
+        ))
+
+        # ── 居中限宽滚动主体（按分段胶囊切换 4 个干净面板） ──────────
+        scroll = ScrollArea(self)
+        themed_style(scroll, "QScrollArea { background: transparent; border: 0; }" + SCROLLBAR_QSS_LIGHT,
+                     "QScrollArea { background: transparent; border: 0; }" + SCROLLBAR_QSS_DARK)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(ScrollArea.NoFrame)
+        scroll.viewport().setStyleSheet("background: transparent;")
+
+        scroll_wrap = QWidget()
+        scroll_wrap.setObjectName("settingsSurface")
+        scroll_wrap.setStyleSheet("#settingsSurface { background: transparent; }")
+        wrap_row = QHBoxLayout(scroll_wrap)
+        wrap_row.setContentsMargins(0, 2, 6, 8)
+        wrap_row.setSpacing(0)
+
+        content = QWidget(scroll_wrap)
+        content.setObjectName("settingsColumn")
+        content.setStyleSheet("#settingsColumn { background: transparent; }")
+        content.setMaximumWidth(860)
+        content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        wrap_row.addStretch(1)
+        wrap_row.addWidget(content, 10)
+        wrap_row.addStretch(1)
+
+        self._settings_stack = QStackedLayout(content)
+        self._settings_stack.setContentsMargins(0, 0, 0, 0)
+        cards = {}
+        card_counter = [0]
+
+        def make_tab_page():
+            page = QWidget(content)
+            page.setStyleSheet("background: transparent;")
+            vbox = QVBoxLayout(page)
+            vbox.setContentsMargins(2, 2, 2, 6)
+            vbox.setSpacing(14)
+            return page, vbox
+
+        def section(parent_page, title, icon, subtitle):
+            idx = card_counter[0]
+            card_counter[0] += 1
+            outer = QWidget(parent_page)
+            panel_style(
+                outer, f"settingsSection{idx}",
+                f"background: {UI['card_l']}; border: 1px solid {UI['border_l']}; border-radius: {UI['radius_card']}px;",
+                f"background: {UI['card_d']}; border: 1px solid {UI['border_d']}; border-radius: {UI['radius_card']}px;",
+            )
+            elevate_card(outer, blur=18, y_offset=2)
             cards[title] = outer
             card = QVBoxLayout(outer)
-            card.setContentsMargins(16, 12, 16, 14)
-            card.setSpacing(12)
+            card.setContentsMargins(22, 18, 22, 20)
+            card.setSpacing(14)
             header = QHBoxLayout()
-            header.setSpacing(10)
+            header.setSpacing(12)
             tile = QWidget(outer)
-            tile.setFixedSize(34, 34)
-            panel_style(tile, "settingsSectionIcon", "background: #e5f4f2; border-radius: 8px;",
-                        "background: #234049; border-radius: 8px;")
+            tile.setFixedSize(36, 36)
+            panel_style(
+                tile, f"settingsSectionIcon{idx}",
+                f"background: {UI['accent_soft_l']}; border: 1px solid #dbeafe; border-radius: 10px;",
+                f"background: {UI['accent_soft_d']}; border: 1px solid #1e3a8a; border-radius: 10px;",
+            )
             tile_layout = QHBoxLayout(tile)
             tile_layout.setContentsMargins(0, 0, 0, 0)
             glyph = IconWidget(icon, tile)
@@ -1856,95 +2315,42 @@ class SettingsInterface(QWidget):
             labels = QVBoxLayout()
             labels.setSpacing(2)
             labels.addWidget(styled_label(outer, title, size=15, weight=700))
-            detail = styled_label(outer, subtitle, size=12, light="#526779", dark="#a7b9ca")
+            detail = styled_label(outer, subtitle, size=12,
+                                  light=UI["text_sub_l"], dark=UI["text_sub_d"])
             detail.setWordWrap(True)
             labels.addWidget(detail)
             header.addLayout(labels, 1)
             card.addLayout(header)
+            card.addWidget(make_divider(outer))
 
             form = QFormLayout()
             form.setRowWrapPolicy(QFormLayout.WrapLongRows)
             form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
             form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-            form.setHorizontalSpacing(14)
-            form.setVerticalSpacing(8)
+            form.setHorizontalSpacing(20)
+            form.setVerticalSpacing(12)
             card.addLayout(form)
-            return form
+            return outer, form
 
-        # ── TMDB 与网络 ───────────────────────────────────────────────────────
-        form = section("TMDB 与网络", FluentIcon.GLOBE, "配置在线匹配、代理和查询缓存")
-        self.key_edit = PasswordLineEdit(content)
-        self.key_edit.setText(self.win.config.get("tmdb_api_key"))
-        self.key_edit.setPlaceholderText("TMDB API Key")
-        self.lang_combo = ComboBox(content)
-        self.lang_combo.addItems(["zh-CN", "zh-TW", "en-US"])
-        self.lang_combo.setCurrentText(self.win.config.get("tmdb_language"))
-        form.addRow("API Key", self.key_edit)
-        form.addRow("搜索语言", self.lang_combo)
-
-        # proxy sub-group
-        proxy_group = QWidget(content)
-        panel_style(proxy_group, "settingsProxy",
-                    "background: #f6f9fb; border: 1px solid #e3eaf0; border-radius: 8px;",
-                    "background: #1e2d3d; border: 1px solid #2d3d4d; border-radius: 8px;")
-        pg_layout = QFormLayout(proxy_group)
-        pg_layout.setContentsMargins(12, 10, 12, 10)
-        pg_layout.setSpacing(8)
-        pg_layout.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.proxy_switch = SwitchButton(content)
-        self.proxy_switch.setChecked(self.win.config.get("proxy_enabled"))
-        self.proxy_host = LineEdit(content)
-        self.proxy_host.setText(self.win.config.get("proxy_host"))
-        pg_layout.addRow("启用代理", self.proxy_switch)
-        pg_layout.addRow("代理地址", self.proxy_host)
-        form.addRow("网络代理", proxy_group)
-
-        # cache sub-group
-        cache_group = QWidget(content)
-        panel_style(cache_group, "settingsCache",
-                    "background: #f6f9fb; border: 1px solid #e3eaf0; border-radius: 8px;",
-                    "background: #1e2d3d; border: 1px solid #2d3d4d; border-radius: 8px;")
-        cg_layout = QFormLayout(cache_group)
-        cg_layout.setContentsMargins(12, 10, 12, 10)
-        cg_layout.setSpacing(8)
-        cg_layout.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.cache_switch = SwitchButton(content)
-        self.cache_switch.setChecked(self.win.config.get("enable_tmdb_cache"))
-        self.cache_hours = LineEdit(content)
-        self.cache_hours.setText(str(self.win.config.get("tmdb_cache_hours")))
-        self.cache_hours.setPlaceholderText("小时数（如 72）")
-        self.cache_hours.setFixedWidth(100)
-        cg_layout.addRow("启用缓存", self.cache_switch)
-        cg_layout.addRow("有效时长", self.cache_hours)
-        form.addRow("TMDB 缓存", cache_group)
-
-        # ── 媒体分析 ──────────────────────────────────────────────────────────
-        form = section("媒体分析", FluentIcon.MEDIA, "选择读取视频和音轨信息的分析引擎")
-        self.engine_combo = ComboBox(content)
-        self.engine_combo.addItems(["ffprobe", "mediainfo"])
-        self.engine_combo.setCurrentText(self.win.config.get("analyze_engine"))
-        form.addRow("分析引擎", self.engine_combo)
-        self.ffprobe_path, self.ffprobe_browse = self._add_engine_path(
-            form, content, "ffprobe 路径", "ffprobe_path", "留空从 PATH 自动查找", "程序 (*.exe)")
-        self.mediainfo_path, self.mediainfo_browse = self._add_engine_path(
-            form, content, "MediaInfo 路径", "mediainfo_path", "留空使用内置库，可指定 CLI 或 DLL", "MediaInfo (*.exe *.dll)")
-
-        # ── 命名与整理 ────────────────────────────────────────────────────────
-        form = section("命名与整理", FluentIcon.FOLDER, "设置归档文件夹默认使用的片名语言")
-        self.folder_lang_combo = ComboBox(content)
+        # ── Tab 0: 命名模板 ───────────────────────────────────────────
+        tab_naming, naming_box = make_tab_page()
+        c_lang, form = section(tab_naming, "命名与整理", FluentIcon.FOLDER, "设置归档文件夹默认使用的片名语言")
+        self.folder_lang_combo = ComboBox(tab_naming)
         self.folder_lang_combo.addItems(["CN", "EN"])
         self.folder_lang_combo.setCurrentText(self.win.config.get("folder_language"))
+        self.folder_lang_combo.setMinimumWidth(140)
         form.addRow("文件夹片名语言", self.folder_lang_combo)
+        naming_box.addWidget(c_lang)
 
         self.naming_editors = {}
         self.naming_previews = {}
         self.naming_reset_buttons = {}
         for kind, label, icon, subtitle in (
-            ("movie", "电影命名", FluentIcon.MOVIE, "设置电影文件夹和文件名的格式"),
-            ("tv", "电视剧命名", FluentIcon.VIDEO, "设置剧集文件名、归档文件夹和季目录"),
+            ("movie", "电影命名", FluentIcon.MOVIE, "自定义电影归档目录与视频文件名格式"),
+            ("tv", "电视剧命名", FluentIcon.VIDEO, "自定义剧集文件名、剧集目录与季目录格式"),
         ):
-            form = section(label, icon, subtitle)
-            file_edit, folder_edit = LineEdit(content), LineEdit(content)
+            c_tpl, form = section(tab_naming, label, icon, subtitle)
+            file_edit, folder_edit = LineEdit(tab_naming), LineEdit(tab_naming)
             cfg = self.win.config
             file_edit.setText(cfg.get(f"{kind}_file_template") or cfg.get("template"))
             folder_edit.setText(cfg.get(f"{kind}_folder_template") or cfg.get("folder_template"))
@@ -1955,21 +2361,21 @@ class SettingsInterface(QWidget):
             file_tags = self._add_template_row(form, "文件名模板", file_edit, (*tags, "ext"))
             self.naming_editors[kind] = (file_edit, folder_edit, file_tags, folder_tags)
             if kind == "tv":
-                self.season_template_edit = LineEdit(content)
+                self.season_template_edit = LineEdit(tab_naming)
                 self.season_template_edit.setText(cfg.get("season_template") or renamer.DEFAULT_SEASON_TEMPLATE)
                 self.season_tags = self._add_template_row(form, "季目录模板", self.season_template_edit, ("season", "season:02d"))
-            reset = PushButton(FluentIcon.RETURN, "恢复默认模板", content)
+            preview_lbl = self._add_naming_preview(form, tab_naming, "实时路径预览")
+            self.naming_previews[kind] = preview_lbl
+            reset = PushButton(FluentIcon.RETURN, "恢复默认模板", tab_naming)
             reset.setToolTip("恢复本区内置模板；保存后生效")
             reset.clicked.connect(lambda _, value=kind: self._reset_naming_template(value))
             self.naming_reset_buttons[kind] = reset
-
-            preview_lbl = self._add_naming_preview(form, content, "路径预览")
-            self.naming_previews[kind] = preview_lbl
-
             actions = QHBoxLayout()
             actions.addWidget(reset)
             actions.addStretch(1)
-            form.addRow(actions)
+            form.addRow("", actions)
+            naming_box.addWidget(c_tpl)
+        naming_box.addStretch(1)
 
         for file_edit, folder_edit, *_ in self.naming_editors.values():
             file_edit.textChanged.connect(self._update_naming_previews)
@@ -1978,38 +2384,137 @@ class SettingsInterface(QWidget):
         self.folder_lang_combo.currentTextChanged.connect(self._update_naming_previews)
         self._update_naming_previews()
 
-        # ── 外观 ──────────────────────────────────────────────────────────────
-        form = section("外观", FluentIcon.PALETTE, "选择浅色、深色或跟随系统")
-        self.theme_combo = ComboBox(content)
+        # ── Tab 1: TMDB 与网络 ────────────────────────────────────────
+        tab_tmdb, tmdb_box = make_tab_page()
+        c_tmdb, form = section(tab_tmdb, "TMDB 匹配配置", FluentIcon.GLOBE, "配置在线影视元数据 API Key 与首选检索语言")
+        self.key_edit = PasswordLineEdit(tab_tmdb)
+        self.key_edit.setText(self.win.config.get("tmdb_api_key"))
+        self.key_edit.setPlaceholderText("输入 TMDB API Key 或 Read Access Token")
+        self.lang_combo = ComboBox(tab_tmdb)
+        self.lang_combo.addItems(["zh-CN", "zh-TW", "en-US"])
+        self.lang_combo.setCurrentText(self.win.config.get("tmdb_language"))
+        self.lang_combo.setMinimumWidth(140)
+        form.addRow("API Key", self.key_edit)
+        form.addRow("搜索语言", self.lang_combo)
+        tmdb_box.addWidget(c_tmdb)
+
+        c_net, form = section(tab_tmdb, "代理与查询缓存", FluentIcon.SYNC, "按需启用 HTTP 代理并缓存 TMDB 查询结果以加速批量预览")
+        proxy_group = QWidget(tab_tmdb)
+        panel_style(proxy_group, "settingsProxy",
+                    f"background: {UI['surface_sub_l']}; border: 1px solid {UI['border_l']}; border-radius: {UI['radius_inner']}px;",
+                    f"background: {UI['surface_sub_d']}; border: 1px solid {UI['border_d']}; border-radius: {UI['radius_inner']}px;")
+        pg_layout = QFormLayout(proxy_group)
+        pg_layout.setContentsMargins(16, 12, 16, 12)
+        pg_layout.setHorizontalSpacing(16)
+        pg_layout.setVerticalSpacing(10)
+        pg_layout.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.proxy_switch = SwitchButton(proxy_group)
+        self.proxy_switch.setChecked(self.win.config.get("proxy_enabled"))
+        self.proxy_host = LineEdit(proxy_group)
+        self.proxy_host.setText(self.win.config.get("proxy_host"))
+        pg_layout.addRow("启用代理", self.proxy_switch)
+        pg_layout.addRow("代理地址", self.proxy_host)
+        form.addRow("网络代理", proxy_group)
+
+        cache_group = QWidget(tab_tmdb)
+        panel_style(cache_group, "settingsCache",
+                    f"background: {UI['surface_sub_l']}; border: 1px solid {UI['border_l']}; border-radius: {UI['radius_inner']}px;",
+                    f"background: {UI['surface_sub_d']}; border: 1px solid {UI['border_d']}; border-radius: {UI['radius_inner']}px;")
+        cg_layout = QFormLayout(cache_group)
+        cg_layout.setContentsMargins(16, 12, 16, 12)
+        cg_layout.setHorizontalSpacing(16)
+        cg_layout.setVerticalSpacing(10)
+        cg_layout.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.cache_switch = SwitchButton(cache_group)
+        self.cache_switch.setChecked(self.win.config.get("enable_tmdb_cache"))
+        self.cache_hours = LineEdit(cache_group)
+        self.cache_hours.setText(str(self.win.config.get("tmdb_cache_hours")))
+        self.cache_hours.setPlaceholderText("小时数（如 72）")
+        self.cache_hours.setFixedWidth(110)
+        cg_layout.addRow("启用缓存", self.cache_switch)
+        cg_layout.addRow("有效时长", self.cache_hours)
+        form.addRow("TMDB 缓存", cache_group)
+        tmdb_box.addWidget(c_net)
+        tmdb_box.addStretch(1)
+
+        # ── Tab 2: 媒体分析 ───────────────────────────────────────────
+        tab_media, media_box = make_tab_page()
+        c_media, form = section(tab_media, "媒体信息分析引擎", FluentIcon.MEDIA, "选择用于提取分辨率、HDR、视频编码和音轨信息的底层引擎")
+        self.engine_combo = ComboBox(tab_media)
+        self.engine_combo.addItems(["ffprobe", "mediainfo"])
+        self.engine_combo.setCurrentText(self.win.config.get("analyze_engine"))
+        self.engine_combo.setMinimumWidth(160)
+        form.addRow("分析引擎", self.engine_combo)
+        self.ffprobe_path, self.ffprobe_browse = self._add_engine_path(
+            form, tab_media, "ffprobe 路径", "ffprobe_path", "留空从 PATH 自动查找", "程序 (*.exe)")
+        self.mediainfo_path, self.mediainfo_browse = self._add_engine_path(
+            form, tab_media, "MediaInfo 路径", "mediainfo_path", "留空使用内置库，可指定 CLI 或 DLL", "MediaInfo (*.exe *.dll)")
+        media_box.addWidget(c_media)
+        media_box.addStretch(1)
+
+        # ── Tab 3: 外观与高级 ─────────────────────────────────────────
+        tab_adv, adv_box = make_tab_page()
+        c_theme, form = section(tab_adv, "界面外观", FluentIcon.PALETTE, "选择浅色、深色或跟随系统自动切换")
+        self.theme_combo = ComboBox(tab_adv)
         self.theme_combo.addItems(["Auto", "Light", "Dark"])
         self.theme_combo.setCurrentText(self.win.config.get("theme"))
-        form.addRow("主题", self.theme_combo)
+        self.theme_combo.setMinimumWidth(160)
+        form.addRow("主题模式", self.theme_combo)
+        adv_box.addWidget(c_theme)
 
-        # ── 高级设置 ──────────────────────────────────────────────────────────
-        form = section("高级设置（文件名识别）", FluentIcon.FILTER, "按需加载自定义识别规则和 GuessIt 配置")
-        self.advanced_toggle = PushButton("展开识别规则设置", content)
+        c_adv, form = section(tab_adv, "高级识别规则", FluentIcon.FILTER, "按需加载自定义词库与 GuessIt 配置文件（默认留空即可）")
+        self.advanced_toggle = PushButton("展开识别规则设置", tab_adv)
         self.advanced_toggle.setCheckable(True)
-        form.addRow(self.advanced_toggle)
-        self.advanced_panel = QWidget(content)
+        form.addRow("", self.advanced_toggle)
+        self.advanced_panel = QWidget(tab_adv)
         advanced = QFormLayout(self.advanced_panel)
-        advanced.setContentsMargins(0, 0, 0, 0)
-        advanced.setSpacing(8)
+        advanced.setContentsMargins(0, 4, 0, 0)
+        advanced.setHorizontalSpacing(18)
+        advanced.setVerticalSpacing(10)
         advanced.setRowWrapPolicy(QFormLayout.WrapLongRows)
-        hint = CaptionLabel("两项均可留空，使用内置识别。自定义规则可锁定 TMDB 条目或修正季集。", self.advanced_panel)
+        hint = styled_label(self.advanced_panel, "两项均可留空；支持本地文件或 https:// 远程地址（自动缓存，断网时回退上次成功的副本）。自定义规则可锁定特定 TMDB 条目或修正季集。",
+                            size=12, light=UI["text_sub_l"], dark=UI["text_sub_d"])
         hint.setWordWrap(True)
         advanced.addRow(hint)
         self.rules_edit, _ = self._add_engine_path(
-            advanced, self.advanced_panel, "识别规则", "rules_path", "留空不加载自定义规则", "规则 (*.txt)")
+            advanced, self.advanced_panel, "识别规则", "rules_path",
+            "留空不加载；可填本地路径或 https:// 地址", "规则 (*.txt)")
         self.options_edit, _ = self._add_engine_path(
-            advanced, self.advanced_panel, "GuessIt 配置", "options_path", "留空使用 GuessIt 默认解析", "YAML (*.yaml *.yml)")
+            advanced, self.advanced_panel, "GuessIt 配置", "options_path",
+            "留空使用默认；可填本地路径或 https:// 地址", "YAML (*.yaml *.yml)")
+        self.rules_check = PushButton("检查规则来源", self.advanced_panel)
+        self.rules_status = styled_label(self.advanced_panel, "", size=12,
+                                         light=UI["text_sub_l"], dark=UI["text_sub_d"])
+        self.rules_status.setWordWrap(True)
+        check_row = QHBoxLayout()
+        check_row.setContentsMargins(0, 0, 0, 0)
+        check_row.setSpacing(10)
+        check_row.addWidget(self.rules_check)
+        check_row.addWidget(self.rules_status, 1)
+        advanced.addRow("", check_row)
+        self.rules_check.clicked.connect(self._check_rule_sources)
         form.addRow(self.advanced_panel)
         self.advanced_panel.hide()
         self.advanced_toggle.toggled.connect(self._toggle_advanced)
+        adv_box.addWidget(c_adv)
+        adv_box.addStretch(1)
 
-        for title in ("命名与整理", "电影命名", "电视剧命名", "TMDB 与网络",
-                      "媒体分析", "外观", "高级设置（文件名识别）"):
-            sections.addWidget(cards[title])
-        sections.addStretch(1)
+        tab_defs = (
+            ("命名模板", tab_naming),
+            ("TMDB 与网络", tab_tmdb),
+            ("媒体分析", tab_media),
+            ("外观与高级", tab_adv),
+        )
+        for idx, (tab_title, tab_widget) in enumerate(tab_defs):
+            self._settings_stack.addWidget(tab_widget)
+            btn = PushButton(tab_title, seg_shell)
+            btn.setCheckable(True)
+            btn.setMinimumHeight(30)
+            btn.clicked.connect(lambda _, i=idx: self._switch_settings_tab(i))
+            seg_row.addWidget(btn)
+            self._tab_buttons.append(btn)
+        self._switch_settings_tab(0)
+
         self.proxy_host.setEnabled(self.proxy_switch.isChecked())
         self.proxy_switch.checkedChanged.connect(self.proxy_host.setEnabled)
         self.cache_hours.setEnabled(self.cache_switch.isChecked())
@@ -2017,48 +2522,72 @@ class SettingsInterface(QWidget):
         self._update_engine_paths(self.engine_combo.currentText())
         self.engine_combo.currentTextChanged.connect(self._update_engine_paths)
 
-        scroll.setWidget(content)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(ScrollArea.NoFrame)
-        self._settings_surfaces = (scroll.viewport(), content)
+        scroll.setWidget(scroll_wrap)
+        self._settings_surfaces = (scroll.viewport(), scroll_wrap, content)
         self._settings_labels = []
         for form_layout in content.findChildren(QFormLayout):
+            is_sub = form_layout.parentWidget() in (proxy_group, cache_group)
             for row in range(form_layout.rowCount()):
                 item = form_layout.itemAt(row, QFormLayout.LabelRole)
                 if item is not None and item.widget() is not None:
-                    self._settings_labels.append(item.widget())
+                    lbl = item.widget()
+                    lbl.setMinimumWidth(72 if is_sub else 108)
+                    self._settings_labels.append(lbl)
         qconfig.themeChangedFinished.connect(self._update_settings_background)
         self._update_settings_background()
         layout.addWidget(scroll, 1)
+
+        # ── 底部悬浮保存栏 ───────────────────────────────────────────
         save_panel = QWidget(self)
-        panel_style(save_panel, "settingsSave",
-                    "background: #e9f0f5; border: 1px solid #dce5ed; border-radius: 9px;",
-                    "background: #1d2b39; border: 1px solid #2d3d4d; border-radius: 9px;")
+        panel_style(
+            save_panel, "settingsSave",
+            f"background: {UI['card_l']}; border: 1px solid {UI['border_l']}; border-radius: {UI['radius_card']}px;",
+            f"background: {UI['card_d']}; border: 1px solid {UI['border_d']}; border-radius: {UI['radius_card']}px;",
+        )
+        elevate_card(save_panel, blur=16, y_offset=2)
         save_layout = QVBoxLayout(save_panel)
-        save_layout.setContentsMargins(12, 7, 12, 7)
+        save_layout.setContentsMargins(18, 10, 14, 10)
         footer = QHBoxLayout()
-        footer.addWidget(CaptionLabel("模板保存后，重新预览即可应用。", save_panel), 1)
+        footer.addWidget(styled_label(save_panel, "修改后点击右侧保存，回到工作台重新预览即可应用新规则。", size=12,
+                                      light=UI["text_sub_l"], dark=UI["text_sub_d"]), 1)
         self.save_btn = PrimaryPushButton(FluentIcon.SAVE, "保存设置", save_panel)
+        self.save_btn.setMinimumWidth(128)
+        style_cta_button(self.save_btn)
         self.save_btn.clicked.connect(self._on_save)
         footer.addWidget(self.save_btn)
         save_layout.addLayout(footer)
         layout.addWidget(save_panel)
 
+    def _switch_settings_tab(self, index):
+        self._settings_stack.setCurrentIndex(index)
+        for i, btn in enumerate(self._tab_buttons):
+            active = i == index
+            btn.setChecked(active)
+            if active:
+                themed_style(
+                    btn,
+                    "PushButton { background: #ffffff; color: #1d4ed8; border: 1px solid #dbe4f0;"
+                    " border-radius: 7px; font-weight: 600; padding: 4px 14px; }",
+                    "PushButton { background: #232a3b; color: #93c5fd; border: 1px solid #323c54;"
+                    " border-radius: 7px; font-weight: 600; padding: 4px 14px; }",
+                )
+            else:
+                themed_style(
+                    btn,
+                    "PushButton { background: transparent; color: #64748b; border: 1px solid transparent;"
+                    " border-radius: 7px; font-weight: 500; padding: 4px 14px; }"
+                    " PushButton:hover { color: #1e293b; background: rgba(255,255,255,0.5); }",
+                    "PushButton { background: transparent; color: #94a3b8; border: 1px solid transparent;"
+                    " border-radius: 7px; font-weight: 500; padding: 4px 14px; }"
+                    " PushButton:hover { color: #f1f5f9; background: rgba(255,255,255,0.05); }",
+                )
     def _update_settings_background(self):
         dark = isDarkTheme()
-        color = QColor("#1a2532" if dark else "#f2f5f8")
-        foreground = QColor("#edf1f7" if dark else "#202124")
+        foreground = QColor(UI["text_d"] if dark else UI["text_l"])
         for label in self._settings_labels:
             palette = label.palette()
             palette.setColor(label.foregroundRole(), foreground)
             label.setPalette(palette)
-        for surface in self._settings_surfaces:
-            palette = surface.palette()
-            palette.setColor(QPalette.Window, color)
-            palette.setColor(QPalette.Base, color)
-            surface.setBackgroundRole(QPalette.Window)
-            surface.setPalette(palette)
-            surface.setAutoFillBackground(True)
 
     def _toggle_advanced(self, expanded):
         self.advanced_panel.setVisible(expanded)
@@ -2091,11 +2620,15 @@ class SettingsInterface(QWidget):
 
     @staticmethod
     def _add_naming_preview(form, parent, label):
-        value = styled_label(parent, "", size=12, light="#245a58", dark="#a6ddd6")
+        value = QLabel("", parent)
         value.setTextFormat(Qt.PlainText)
-        panel_style(value, "settingsPathPreview",
-                    "color: #245a58; background: #edf6f5; border-radius: 7px; padding: 8px; font-size: 12px;",
-                    "color: #a6ddd6; background: #20383e; border-radius: 7px; padding: 8px; font-size: 12px;")
+        panel_style(
+            value, "settingsPathPreview",
+            f"color: #1d4ed8; background: #eff6ff; border: 1px solid #dbeafe; border-radius: {UI['radius_inner']}px;"
+            " padding: 10px 13px; font-size: 12px; font-family: 'Cascadia Mono', Consolas, 'Microsoft YaHei UI', monospace;",
+            f"color: #93c5fd; background: #14203b; border: 1px solid #1e3a8a; border-radius: {UI['radius_inner']}px;"
+            " padding: 10px 13px; font-size: 12px; font-family: 'Cascadia Mono', Consolas, 'Microsoft YaHei UI', monospace;",
+        )
         value.setWordWrap(True)
         value.setTextInteractionFlags(Qt.TextSelectableByMouse)
         form.addRow(label, value)
@@ -2157,6 +2690,28 @@ class SettingsInterface(QWidget):
                 text = f"模板无效：{exc}"
             label.setText(text)
 
+    def _check_rule_sources(self):
+        parts = []
+        ok = True
+        for label, editor, kind in (("识别规则", self.rules_edit, "rules"),
+                                    ("GuessIt 配置", self.options_edit, "options")):
+            value = editor.text().strip()
+            if not value:
+                parts.append(f"{label}：未设置")
+                continue
+            try:
+                info = renamer.describe_source(value, kind)
+                segment = f"{label}：{info['label']}"
+                if info.get("warning"):
+                    segment += f"（{info['warning']}）"
+                parts.append(segment)
+            except Exception as exc:
+                ok = False
+                parts.append(f"{label}：失败 - {exc}")
+        summary = "；".join(parts)
+        self.rules_status.setText(summary)
+        self.win.notify("success" if ok else "error", "规则来源检查", summary, self)
+
     def _on_save(self):
         cfg = self.win.config
         try:
@@ -2174,6 +2729,14 @@ class SettingsInterface(QWidget):
                 suffixes = {".exe"} if engine == "ffprobe" else {".exe", ".dll"}
                 if selected.suffix.lower() not in suffixes or not selected.is_file():
                     raise ValueError(f"请选择有效的 {engine} 文件：{path_text}")
+            for label, editor, allowed in (("识别规则", self.rules_edit, {".txt"}),
+                                           ("GuessIt 配置", self.options_edit, {".yaml", ".yml"})):
+                value = editor.text().strip()
+                if not value or renamer.is_remote_source(value):
+                    continue
+                picked = Path(value)
+                if picked.suffix.lower() not in allowed or not picked.is_file():
+                    raise ValueError(f"请选择有效的 {label} 文件，或填写 https:// 地址：{value}")
         except ValueError as exc:
             self.win.notify("error", "设置无效", str(exc), self)
             return
@@ -2222,68 +2785,91 @@ class HistoryInterface(QWidget):
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 16)
-        layout.setSpacing(12)
-        layout.addWidget(page_heading(self, "历史记录", "按片名或批次状态查找改名记录"))
+        layout.setContentsMargins(20, 14, 20, 14)
+        layout.setSpacing(10)
+        layout.addWidget(page_heading(self, "历史记录", "按片名或批次状态检索过往重命名与撤销记录"))
+
+        card, card_layout = archive_panel(self, "historyCard")
+        card_layout.setContentsMargins(14, 12, 14, 10)
+        card_layout.setSpacing(10)
+
         toolbar = QHBoxLayout()
-        self.search_edit = LineEdit(self)
-        self.search_edit.setPlaceholderText("搜索片名")
+        toolbar.setSpacing(8)
+        self.search_edit = LineEdit(card)
+        self.search_edit.setPlaceholderText("搜索片名…")
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setMaximumWidth(320)
+        self.search_edit.setMaximumWidth(280)
         toolbar.addWidget(self.search_edit, 1)
-        self.status_filter = ComboBox(self)
+        self.status_filter = ComboBox(card)
         self.status_filter.addItems(["全部状态", *self.STATUS_COLORS])
         toolbar.addWidget(self.status_filter)
-        self.summary = styled_label(self, "", size=12, light="#526779", dark="#a7b9ca")
-        self.summary.setTextFormat(Qt.PlainText)
+        self.summary = pill_badge(card, "0 个批次")
         toolbar.addWidget(self.summary)
         toolbar.addStretch(1)
-        refresh_btn = PushButton(FluentIcon.SYNC, "刷新", self)
+        refresh_btn = PushButton(FluentIcon.SYNC, "刷新", card)
         refresh_btn.clicked.connect(self.refresh)
         toolbar.addWidget(refresh_btn)
-        more = PushButton("⋯", self)
+        more = PushButton("⋯", card)
         more.setFixedWidth(40)
         more.setAccessibleName("更多历史记录操作")
         more.setToolTip("更多操作")
-        self.history_menu = QMenu(more)
-        self.hide_action = self.history_menu.addAction("隐藏历史记录")
-        self.hide_action.triggered.connect(self._clear_history)
-        more.clicked.connect(lambda: self.history_menu.popup(more.mapToGlobal(more.rect().bottomLeft())))
+        self.history_menu = make_context_menu(more)
+        self.hide_action = add_menu_action(self.history_menu, "隐藏历史记录", self._clear_history, FluentIcon.DELETE)
+        more.clicked.connect(lambda: self.history_menu.exec(more.mapToGlobal(more.rect().bottomLeft())))
         toolbar.addWidget(more)
-        layout.addLayout(toolbar)
+        card_layout.addLayout(toolbar)
 
-        self.table = BatchTable(self)
+        self.table = BatchTable(card)
         self.table.setColumnCount(5)
+        self.table.set_column_modes({
+            0: "muted_text",
+            1: "primary_text",
+            2: "kind",
+            3: "muted_text",
+            4: "status",
+        })
         self.table.setHorizontalHeaderLabels(["操作时间", "影视名称", "类型", "文件数", "批次状态"])
         self.table.setAlternatingRowColors(False)
         self.table.setShowGrid(False)
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(40)
-        themed_style(self.table,
-                     "QTableView { background: #ffffff; border: 0; outline: 0; selection-background-color: transparent; }"
-                     " QTableView::item { border-bottom: 1px solid #e8edf2; padding-left: 10px; }",
-                     "QTableView { background: #1a2532; border: 0; outline: 0; selection-background-color: transparent; }"
-                     " QTableView::item { border-bottom: 1px solid #2d3d4d; padding-left: 10px; }")
+        self.table.verticalHeader().setDefaultSectionSize(44)
+        themed_style(
+            self.table,
+            f"QTableView {{ background: {UI['card_l']}; border: 1px solid {UI['border_l']}; border-radius: {UI['radius_inner']}px;"
+            f" outline: 0; selection-background-color: transparent; }}"
+            f" QTableView::item {{ border: 0; }}" + SCROLLBAR_QSS_LIGHT,
+            f"QTableView {{ background: {UI['card_d']}; border: 1px solid {UI['border_d']}; border-radius: {UI['radius_inner']}px;"
+            f" outline: 0; selection-background-color: transparent; }}"
+            f" QTableView::item {{ border: 0; }}" + SCROLLBAR_QSS_DARK,
+        )
         header = self.table.horizontalHeader()
         header.setFixedHeight(34)
         header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        themed_style(header,
-                     "QHeaderView::section { background: #eef3f7; color: #41586a; border: 0; font-weight: 600; padding-left: 10px; }",
-                     "QHeaderView::section { background: #253445; color: #bfcedc; border: 0; font-weight: 600; padding-left: 10px; }")
-        for col, width in ((0, 108), (2, 82), (3, 70), (4, 118)):
+        themed_style(
+            header,
+            f"QHeaderView::section {{ background: {UI['surface_sub_l']}; color: {UI['text_sub_l']}; border: 0;"
+            f" border-bottom: 1px solid {UI['border_l']}; font-size: 11px; font-weight: 600; padding-left: 12px; }}",
+            f"QHeaderView::section {{ background: {UI['surface_sub_d']}; color: {UI['text_sub_d']}; border: 0;"
+            f" border-bottom: 1px solid {UI['border_d']}; font-size: 11px; font-weight: 600; padding-left: 12px; }}",
+        )
+        for col, width in ((0, 104), (2, 88), (3, 72), (4, 118)):
             header.setSectionResizeMode(col, QHeaderView.Fixed)
             header.resizeSection(col, width)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.cellDoubleClicked.connect(self._show_details)
+
         self.history_stack = QStackedLayout()
-        self.empty = styled_label(self, "暂无改名记录", size=17, weight=600, light="#526779", dark="#a7b9ca")
+        self.empty = styled_label(card, "暂无改名记录", size=15, weight=600,
+                                  light=UI["text_sub_l"], dark=UI["text_sub_d"])
         self.empty.setAlignment(Qt.AlignCenter)
         self.history_stack.addWidget(self.empty)
         self.history_stack.addWidget(self.table)
-        layout.addLayout(self.history_stack, 1)
-        layout.addWidget(styled_label(self, "双击记录查看批次详情", size=11, light="#526779", dark="#a7b9ca"))
+        card_layout.addLayout(self.history_stack, 1)
+        card_layout.addWidget(styled_label(card, "双击任意批次记录可查看完整文件改名明细", size=11,
+                                           light=UI["text_muted_l"], dark=UI["text_muted_d"]))
+        layout.addWidget(card, 1)
         self.search_edit.textChanged.connect(self._render_rows)
         self.status_filter.currentIndexChanged.connect(self._render_rows)
         qconfig.themeChangedFinished.connect(self._recolor_status)
@@ -2383,25 +2969,17 @@ class HistoryInterface(QWidget):
         self._recolor_status()
 
     def _recolor_status(self):
-        dark = int(isDarkTheme())
-        dots = {}
-        for label, colors in self.STATUS_COLORS.items():
-            pixmap = QPixmap(12, 12)
-            pixmap.fill(Qt.transparent)
-            painter = QPainter(pixmap)
-            painter.setRenderHint(QPainter.Antialiasing)
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(colors[dark]))
-            painter.drawEllipse(3, 3, 6, 6)
-            painter.end()
-            dots[label] = QIcon(pixmap)
+        dark = isDarkTheme()
+        group_bg = QColor("#1c1f26" if dark else "#f4f5f8")
+        group_fg = QColor("#e4e4e7" if dark else "#27272a")
         for row in range(self.table.rowCount()):
             cell = self.table.item(row, 4)
             if cell is None:
                 heading = self.table.item(row, 0)
-                heading.setForeground(QColor("#81ddd0" if dark else "#00756b"))
-            else:
-                cell.setIcon(dots[cell.text()])
+                if heading is not None:
+                    heading.setForeground(group_fg)
+                    heading.setBackground(group_bg)
+        self.table.viewport().update()
 
     def _show_details(self, row, _column=0):
         batch = self.row_batches.get(row)
@@ -2421,9 +2999,11 @@ class HistoryInterface(QWidget):
         field.setReadOnly(True)
         field.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
         field.setFixedHeight(max(70, min(250, 44 + 100 * len(batch['entries']), parent.height() - 230)))
-        setCustomStyleSheet(field,
-                            "QPlainTextEdit#historyDetail { background: #f0f5fa; color: #172332; }",
-                            "QPlainTextEdit#historyDetail { background: #202631; color: #edf1f7; }")
+        setCustomStyleSheet(
+            field,
+            f"QPlainTextEdit#historyDetail {{ background: {UI['surface_sub_l']}; color: {UI['text_l']}; border: 1px solid {UI['border_l']}; border-radius: 8px; padding: 10px; }}",
+            f"QPlainTextEdit#historyDetail {{ background: {UI['surface_sub_d']}; color: {UI['text_d']}; border: 1px solid {UI['border_d']}; border-radius: 8px; padding: 10px; }}",
+        )
         lines = []
         for entry in batch['entries']:
             status = ('已撤销' if entry.get('undone') else
@@ -2464,34 +3044,55 @@ class LogTrajectoryDelegate(QStyledItemDelegate):
         dark = isDarkTheme()
         rect = option.rect
         x, y, width, height = rect.x(), rect.y(), rect.width(), rect.height()
-        foreground = QColor("#edf4fa" if dark else "#203343")
-        muted = QColor("#abc0d0" if dark else "#526779")
-        accent = QColor(({"ERROR": "#ffa5ae", "WARNING": "#ffd097"} if dark else
-                         {"ERROR": "#a43345", "WARNING": "#855311"}).get(severity, "#72cdbf" if dark else "#008579"))
+        foreground = QColor(UI["text_d"] if dark else UI["text_l"])
+        muted = QColor(UI["text_sub_d"] if dark else UI["text_sub_l"])
+        accent = QColor(({"ERROR": "#f43f5e", "WARNING": "#f59e0b"} if dark else
+                         {"ERROR": "#e11d48", "WARNING": "#d97706"}).get(severity, "#22c55e"))
         painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
         painter.setClipRect(rect)
         if option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
-            painter.fillRect(rect.adjusted(12, 0, 0, 0), QColor("#233747" if dark else "#eef6f5"))
-        painter.setPen(QColor("#2d494e" if dark else "#d3e9e6"))
-        painter.drawLine(x + 9, y, x + 9, y + height)
-        painter.setPen(QColor("#2d3d4d" if dark else "#edf1f5"))
-        painter.drawLine(x + 22, rect.bottom(), rect.right(), rect.bottom())
-        painter.fillRect(x + 6, y + (height - 7) // 2, 7, 7, accent)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#20232b" if dark else "#f4f5f8"))
+            painter.drawRoundedRect(QRectF(rect).adjusted(20, 2, -4, -2), 6, 6)
+        painter.setPen(QColor(UI["divider_d"] if dark else UI["divider_l"]))
+        painter.drawLine(x + 11, y, x + 11, y + height)
+        painter.drawLine(x + 26, rect.bottom(), rect.right() - 6, rect.bottom())
 
-        def draw(left, available, text, color):
+        cy = y + height / 2.0
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(accent)
+        painter.drawEllipse(QPointF(x + 11.5, cy), 3.3, 3.3)
+
+        def draw(left, available, text, color, bold=False):
             if available <= 0:
                 return
+            if bold:
+                f = painter.font()
+                f.setWeight(QFont.DemiBold)
+                painter.setFont(f)
             painter.setPen(color)
             text = painter.fontMetrics().elidedText(text, Qt.ElideRight, available)
             painter.drawText(x + left, y, available, height, Qt.AlignLeft | Qt.AlignVCenter, text)
+            if bold:
+                f = painter.font()
+                f.setWeight(QFont.Normal)
+                painter.setFont(f)
 
-        draw(23, 75, stamp[11:] if stamp else "—", muted)
-        draw(109, 119 if detail else width - 217, title, accent if severity in ("ERROR", "WARNING") else foreground)
+        draw(28, 72, stamp[11:] if stamp else "—", muted)
+        content_left = 110
+        action_w = 88
+        content_avail = max(80, width - content_left - action_w - 14)
+        title_color = accent if severity in ("ERROR", "WARNING") else foreground
         if detail:
-            draw(236, width - 340, detail, muted)
+            title_w = min(230, max(126, int(content_avail * 0.34)))
+            draw(content_left, title_w, title, title_color, bold=True)
+            draw(content_left + title_w + 12, content_avail - title_w - 12, detail, muted)
+        else:
+            draw(content_left, content_avail, title, title_color, bold=(severity in ("ERROR", "WARNING")))
         following = index.siblingAtRow(index.row() + 1)
         expanded = following.isValid() and following.data(Qt.UserRole) is None
-        draw(width - 92, 88, "收起原文 ▴" if expanded else "展开原文 ▾", muted)
+        draw(width - action_w - 6, action_w, "收起原文 ▴" if expanded else "展开原文 ▾", muted)
         painter.restore()
 
 
@@ -2507,56 +3108,46 @@ class LogInterface(QWidget):
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 18, 24, 16)
+        layout.setContentsMargins(20, 14, 20, 14)
         layout.setSpacing(10)
-        header = QHBoxLayout()
-        header.setSpacing(8)
-        heading = QVBoxLayout()
-        heading.setSpacing(3)
-        heading.addWidget(styled_label(self, "运行日志", size=22, weight=700))
-        heading.addWidget(styled_label(self, "按时间查看预览、归档和撤销记录", size=12,
-                                       light="#526779", dark="#a7b9ca"))
-        header.addLayout(heading)
-        header.addStretch(1)
+
         self.search_edit = LineEdit(self)
-        self.search_edit.setPlaceholderText("搜索日志")
+        self.search_edit.setPlaceholderText("搜索日志关键字…")
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setMaximumWidth(280)
+        self.search_edit.setFixedWidth(250)
         self.search_edit.setAccessibleName("搜索日志")
-        header.addWidget(self.search_edit, 1)
-        header.addWidget(styled_label(self, "筛选", size=12, light="#526779", dark="#a7b9ca"))
+        layout.addWidget(page_heading(self, "运行日志", "按时间顺序追踪预览、归档、撤销与异常记录",
+                                      trailing=self.search_edit))
+
         self.level_combo = ComboBox(self)
         self.level_combo.addItems(["全部", "INFO", "WARNING", "ERROR"])
-        self.level_combo.setMinimumWidth(106)
         self.level_combo.setAccessibleName("日志级别")
-        header.addWidget(self.level_combo)
-        layout.addLayout(header)
+        self.level_combo.hide()
 
-        panel = QWidget(self)
-        panel_style(panel, "logTrajectory", "background: #fff; border: 1px solid #dce5ed; border-radius: 10px;",
-                    "background: #1a2532; border: 1px solid #2d3d4d; border-radius: 10px;")
-        body = QVBoxLayout(panel)
-        body.setContentsMargins(10, 4, 10, 8)
-        body.setSpacing(0)
+        panel, body = archive_panel(self, "logTrajectory")
+        body.setContentsMargins(14, 12, 14, 10)
+        body.setSpacing(10)
         tabs = QHBoxLayout()
+        tabs.setSpacing(6)
         self.level_tabs = {}
-        for name, index in (("全部", 0), ("警告", 2), ("错误", 3)):
+        for name, index in (("全部", 0), ("信息", 1), ("警告", 2), ("错误", 3)):
             button = PushButton(name, panel)
             button.setCheckable(True)
             button.clicked.connect(lambda _, i=index: self._choose_level(i))
             self.level_tabs[name] = (index, button)
             tabs.addWidget(button)
         tabs.addStretch()
-        tabs.addWidget(styled_label(panel, "时间顺序 · 最新在底部", size=12,
-                                    light="#526779", dark="#a7b9ca"))
+        tabs.addWidget(styled_label(panel, "时间顺序 · 最新在底部", size=11,
+                                    light=UI["text_muted_l"], dark=UI["text_muted_d"]))
         body.addLayout(tabs)
+        body.addWidget(make_divider(panel))
         self.events = QListWidget(panel)
         self.events.setWordWrap(False)
         self.events.setAccessibleName("运行轨迹；点击记录展开原文")
         self.events.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.events.setItemDelegate(LogTrajectoryDelegate(self.events))
-        themed_style(self.events, "QListWidget { background: #fff; border: 0; outline: 0; }",
-                     "QListWidget { background: #1a2532; border: 0; outline: 0; }")
+        themed_style(self.events, f"QListWidget {{ background: {UI['card_l']}; border: 0; outline: 0; }}" + SCROLLBAR_QSS_LIGHT,
+                     f"QListWidget {{ background: {UI['card_d']}; border: 0; outline: 0; }}" + SCROLLBAR_QSS_DARK)
         self.events.itemClicked.connect(self._toggle_detail)
         self.events.installEventFilter(self)
         self.empty = styled_label(panel, "暂无运行日志", size=14, light="#526779", dark="#a7b9ca")
@@ -2588,6 +3179,7 @@ class LogInterface(QWidget):
         clear.clicked.connect(self._on_clear)
         footer.addWidget(clear)
         self.export_btn = PrimaryPushButton(FluentIcon.SAVE, "导出日志", self)
+        style_cta_button(self.export_btn)
         self.export_btn.setToolTip("导出当前显示的日志，保留完整纯文本")
         self.export_btn.clicked.connect(self._on_export)
         footer.addWidget(self.export_btn)
@@ -2608,9 +3200,11 @@ class LogInterface(QWidget):
         self._sync_tabs()
 
     def _sync_tabs(self):
-        counts = {"全部": len(self.records), "警告": 0, "错误": 0}
+        counts = {"全部": len(self.records), "信息": 0, "警告": 0, "错误": 0}
         for _, level, _ in self.records:
-            if level == "WARNING":
+            if level == "INFO":
+                counts["信息"] += 1
+            elif level == "WARNING":
                 counts["警告"] += 1
             elif level == "ERROR":
                 counts["错误"] += 1
@@ -2722,9 +3316,11 @@ class LogInterface(QWidget):
         text.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
         text.document().setDocumentMargin(12)
         text.setObjectName("logBatchDetail")
-        themed_style(text,
-                     "#logBatchDetail { background: #f5f8fb; color: #203343; border: 1px solid #dce7ec; border-radius: 6px; }",
-                     "#logBatchDetail { background: #17232f; color: #edf4fa; border: 1px solid #334657; border-radius: 6px; }")
+        themed_style(
+            text,
+            f"#logBatchDetail {{ background: {UI['surface_sub_l']}; color: {UI['text_l']}; border: 1px solid {UI['border_l']}; border-radius: 8px; }}" + SCROLLBAR_QSS_LIGHT,
+            f"#logBatchDetail {{ background: {UI['canvas_d']}; color: {UI['text_d']}; border: 1px solid {UI['border_d']}; border-radius: 8px; }}" + SCROLLBAR_QSS_DARK,
+        )
         text._batch_content = content
         text.setHtml(self._detail_html(content))
         layout.addWidget(text, 1)
@@ -2742,9 +3338,9 @@ class LogInterface(QWidget):
     @staticmethod
     def _detail_html(content):
         dark = isDarkTheme()
-        muted, accent, foreground = (("#abc0d0", "#8ddbd1", "#edf4fa") if dark else
-                                      ("#526779", "#006d62", "#203343"))
-        line = "#334657" if dark else "#dce7ec"
+        muted, accent, foreground = ((UI["text_sub_d"], UI["text_d"], UI["text_d"]) if dark else
+                                      (UI["text_sub_l"], UI["text_l"], UI["text_l"]))
+        line = UI["divider_d"] if dark else UI["divider_l"]
         fragments = []
         for index, value in enumerate(content.splitlines()):
             value = value.strip()
@@ -2816,24 +3412,25 @@ class LogInterface(QWidget):
 class AboutBanner(WorkbenchBanner):
     def __init__(self, parent):
         QWidget.__init__(self, parent)
-        self.setFixedHeight(186)
+        self.setMinimumHeight(168)
         row = QHBoxLayout(self)
-        row.setContentsMargins(28, 18, 28, 18)
+        row.setContentsMargins(28, 22, 28, 22)
         row.setSpacing(20)
         tile = QLabel(self)
-        tile.setFixedSize(70, 70)
+        tile.setFixedSize(68, 68)
         tile.setAlignment(Qt.AlignCenter)
         tile.setPixmap(QIcon(str(Path(__file__).with_name("renamer.ico"))).pixmap(46, 46))
-        surface = "background: #162d41; border: 1px solid #3c6170; border-radius: 16px;"
+        surface = "background: #20232b; border: 1px solid #323642; border-radius: 16px;"
         panel_style(tile, "aboutAppIcon", surface, surface)
         row.addWidget(tile, 0, Qt.AlignVCenter)
         names = QVBoxLayout()
         names.setSpacing(4)
         names.addStretch()
-        for value, size, color, weight in (("P I A N J I A N", 11, "#80dfd2", 700),
-                                            (APP_NAME, 38, "#f5fbff", 700),
-                                            ("影视重命名助手", 17, "#deebf3", 600),
-                                            ("批量改名、字幕联动与归档", 13, "#bacfdc", 400)):
+        names.addWidget(styled_label(self, "PIANJIAN", size=11, weight=700,
+                                     light="#a1a1aa", dark="#a1a1aa", extra="letter-spacing: 2.5px;"))
+        for value, size, color, weight in ((APP_NAME, 32, "#fafafa", 800),
+                                            ("影视重命名助手", 15, "#e4e4e7", 600),
+                                            ("批量识别、字幕联动与规范归档", 12, "#a1a1aa", 400)):
             names.addWidget(styled_label(self, value, size=size, weight=weight, light=color, dark=color))
         names.addStretch()
         row.addLayout(names, 1)
@@ -2845,108 +3442,205 @@ class AboutInterface(QWidget):
 
     @staticmethod
     def _card(parent, name, title):
-        card = QWidget(parent)
-        panel_style(card, name, "background: #fff; border: 1px solid #dce5ed; border-radius: 11px;",
-                    "background: #1a2532; border: 1px solid #2d3d4d; border-radius: 11px;")
-        body = QVBoxLayout(card)
-        body.setContentsMargins(18, 14, 18, 14)
-        body.setSpacing(8)
-        body.addWidget(styled_label(card, title, size=17, weight=700))
+        card, body = archive_panel(parent, name)
+        body.setContentsMargins(20, 18, 20, 18)
+        body.setSpacing(12)
+        body.addWidget(styled_label(card, title, size=14, weight=700))
+        body.addWidget(make_divider(card))
         return card, body
 
     def __init__(self, main_window: MainWindow):
         super().__init__()
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(24, 22, 24, 16)
+        outer.setContentsMargins(24, 16, 24, 14)
+        outer.setSpacing(12)
+        outer.addWidget(page_heading(self, "关于", "片鉴影视重命名助手 · 版本信息与核心组件"))
+
         scroll = ScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(ScrollArea.NoFrame)
-        scroll.setStyleSheet("QScrollArea { background: transparent; border: 0; }")
-        page = QWidget(scroll)
-        page.setObjectName("aboutSurface")
-        page.setStyleSheet("#aboutSurface { background: transparent; }")
-        scroll.setWidget(page)
-        outer.addWidget(scroll)
+        themed_style(scroll, "QScrollArea { background: transparent; border: 0; }" + SCROLLBAR_QSS_LIGHT,
+                     "QScrollArea { background: transparent; border: 0; }" + SCROLLBAR_QSS_DARK)
+        scroll.viewport().setStyleSheet("background: transparent;")
+
+        wrap = QWidget(scroll)
+        wrap.setObjectName("aboutSurface")
+        wrap.setStyleSheet("#aboutSurface { background: transparent; }")
+        wrap_row = QHBoxLayout(wrap)
+        wrap_row.setContentsMargins(0, 2, 6, 8)
+        wrap_row.setSpacing(0)
+
+        page = QWidget(wrap)
+        page.setStyleSheet("background: transparent;")
+        page.setMaximumWidth(920)
+        page.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        wrap_row.addStretch(1)
+        wrap_row.addWidget(page, 10)
+        wrap_row.addStretch(1)
+        scroll.setWidget(wrap)
+        outer.addWidget(scroll, 1)
+
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 6)
+        layout.setContentsMargins(2, 2, 2, 6)
         layout.setSpacing(14)
-        layout.addWidget(AboutBanner(page))
 
-        middle = QHBoxLayout()
-        middle.setSpacing(14)
-        workflow, body = self._card(page, "aboutWorkflow", "使用流程")
-        steps = QHBoxLayout()
-        steps.setSpacing(8)
-        for index, (icon, title, detail) in enumerate((
-            (FluentIcon.FOLDER, "导入素材", "选择视频或文件夹"),
-            (FluentIcon.VIEW, "核对预览", "确认片名和新路径"),
-            (FluentIcon.ACCEPT, "改名归档", "同名字幕随视频处理"),
+        # ── Bento 顶部通透品牌主卡（告别厚重旧横幅） ──────────────────
+        hero, hero_v = archive_panel(page, "aboutHeroCard")
+        hero_v.setContentsMargins(26, 24, 26, 24)
+        hero_row = QHBoxLayout()
+        hero_row.setSpacing(20)
+
+        icon_tile = QLabel(hero)
+        icon_tile.setFixedSize(76, 76)
+        icon_tile.setAlignment(Qt.AlignCenter)
+        icon_tile.setPixmap(QIcon(str(Path(__file__).with_name("renamer.ico"))).pixmap(50, 50))
+        panel_style(
+            icon_tile, "aboutHeroIcon",
+            "background: #eff6ff; border: 1px solid #dbeafe; border-radius: 18px;",
+            "background: #172554; border: 1px solid #1e3a8a; border-radius: 18px;",
+        )
+        hero_row.addWidget(icon_tile, 0, Qt.AlignVCenter)
+
+        brand_col = QVBoxLayout()
+        brand_col.setSpacing(5)
+        title_line = QHBoxLayout()
+        title_line.setSpacing(10)
+        title_line.addWidget(styled_label(hero, APP_NAME, size=26, weight=800))
+        ver_pill = pill_badge(hero, "v1.4.1")
+        title_line.addWidget(ver_pill, 0, Qt.AlignVCenter)
+        title_line.addStretch(1)
+        brand_col.addLayout(title_line)
+        brand_col.addWidget(styled_label(hero, "智能影视重命名、同名字幕联动与规范归档工具", size=13,
+                                         light=UI["text_sub_l"], dark=UI["text_sub_d"]))
+        brand_col.addWidget(styled_label(hero, "PIANJIAN  ·  PySide6 Fluent Design  ·  本地优先", size=11,
+                                         light=UI["text_muted_l"], dark=UI["text_muted_d"]))
+        hero_row.addLayout(brand_col, 1)
+
+        btn_col = QVBoxLayout()
+        btn_col.setSpacing(8)
+        btn_col.addStretch()
+        gh_btn = PushButton(FluentIcon.GITHUB, "GitHub 仓库", hero)
+        gh_btn.setMinimumWidth(132)
+        gh_btn.setMinimumHeight(34)
+        gh_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self.PROJECT_URL)))
+        upd_btn = PrimaryPushButton(FluentIcon.DOWNLOAD, "检查更新", hero)
+        upd_btn.setMinimumWidth(132)
+        style_cta_button(upd_btn)
+        upd_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self.PROJECT_URL + "/releases/latest")))
+        btn_col.addWidget(gh_btn)
+        btn_col.addWidget(upd_btn)
+        btn_col.addStretch()
+        hero_row.addLayout(btn_col)
+        hero_v.addLayout(hero_row)
+        layout.addWidget(hero)
+
+        # ── Bento 下方三列等高卡片网格（工作流程 | 技术支持 | 快速链接） ─
+        bento_row = QHBoxLayout()
+        bento_row.setSpacing(14)
+
+        # Card 1: 工作流程
+        workflow, wf_body = self._card(page, "aboutWorkflow", "工作流程")
+        for idx, (num, title, detail) in enumerate((
+            ("1", "导入素材", "拖入视频或文件夹，自动解析片名与编码"),
+            ("2", "核对预览", "左右对照完整文件名，确认无误再执行"),
+            ("3", "改名归档", "一键规范重命名并联动同名字幕归档"),
         )):
-            step = QVBoxLayout()
-            step.setSpacing(7)
-            tile = QWidget(workflow)
-            tile.setFixedSize(36, 36)
-            panel_style(tile, "aboutStepTile", "background: #e5f4f2; border-radius: 8px;",
-                        "background: #233f48; border-radius: 8px;")
-            tile_layout = QHBoxLayout(tile)
-            tile_layout.setContentsMargins(0, 0, 0, 0)
-            glyph = IconWidget(icon, tile)
-            glyph.setFixedSize(17, 17)
-            tile_layout.addWidget(glyph, 0, Qt.AlignCenter)
-            step.addWidget(tile)
-            step.addWidget(styled_label(workflow, title, size=14, weight=600))
-            caption = styled_label(workflow, detail, size=12, light="#526779", dark="#a7b9ca")
-            caption.setWordWrap(True)
-            step.addWidget(caption)
-            step.addStretch()
-            steps.addLayout(step, 1)
-            if index < 2:
-                arrow = IconWidget(FluentIcon.RIGHT_ARROW, workflow)
-                arrow.setFixedSize(15, 36)
-                steps.addWidget(arrow, 0, Qt.AlignTop)
-        body.addStretch()
-        body.addLayout(steps)
-        body.addStretch()
-        note = styled_label(workflow, "改名后可在历史记录查看批次，需要时可在工作台撤销。",
-                            size=12, light="#526779", dark="#a7b9ca")
+            step_box = QWidget(workflow)
+            panel_style(
+                step_box, f"aboutStepBox{idx}",
+                f"background: {UI['surface_sub_l']}; border: 1px solid {UI['divider_l']}; border-radius: {UI['radius_inner']}px;",
+                f"background: {UI['surface_sub_d']}; border: 1px solid {UI['border_d']}; border-radius: {UI['radius_inner']}px;",
+            )
+            s_row = QHBoxLayout(step_box)
+            s_row.setContentsMargins(12, 10, 12, 10)
+            s_row.setSpacing(10)
+            num_badge = QLabel(num, step_box)
+            num_badge.setFixedSize(24, 24)
+            num_badge.setAlignment(Qt.AlignCenter)
+            themed_style(
+                num_badge,
+                "QLabel { background: #eff6ff; color: #1d4ed8; border: 1px solid #dbeafe;"
+                " font-size: 11px; font-weight: 700; border-radius: 7px; }",
+                "QLabel { background: #172554; color: #93c5fd; border: 1px solid #1e3a8a;"
+                " font-size: 11px; font-weight: 700; border-radius: 7px; }",
+            )
+            s_row.addWidget(num_badge, 0, Qt.AlignTop)
+            s_col = QVBoxLayout()
+            s_col.setSpacing(2)
+            s_col.addWidget(styled_label(step_box, title, size=13, weight=700))
+            desc = styled_label(step_box, detail, size=11, light=UI["text_sub_l"], dark=UI["text_sub_d"])
+            desc.setWordWrap(True)
+            s_col.addWidget(desc)
+            s_row.addLayout(s_col, 1)
+            wf_body.addWidget(step_box)
+        wf_body.addStretch(1)
+        note = styled_label(workflow, "所有改名批次均记录在历史中，随时可一键撤销。",
+                            size=11, light=UI["text_muted_l"], dark=UI["text_muted_d"])
         note.setWordWrap(True)
-        body.addWidget(note)
-        middle.addWidget(workflow, 5)
+        wf_body.addWidget(note)
+        bento_row.addWidget(workflow, 4)
 
-        resources, body = self._card(page, "aboutResources", "项目资源")
-        body.setSpacing(4)
-        for icon, label, url in ((FluentIcon.GITHUB, "GitHub 项目", self.PROJECT_URL),
-                                 (FluentIcon.DOWNLOAD, "下载与更新", self.PROJECT_URL + "/releases/latest"),
-                                 (FluentIcon.HISTORY, "更新记录", self.PROJECT_URL + "/blob/main/CHANGELOG.md"),
-                                 (FluentIcon.FILTER, "可选识别规则", self.RULES_URL)):
+        # Card 2: 技术支持
+        tech, tech_body = self._card(page, "aboutComponents", "技术支持")
+        for idx, (icon, label, detail) in enumerate((
+            (FluentIcon.FILTER, "GuessIt", "文件名智能解析与季集特征提取"),
+            (FluentIcon.GLOBE, "TMDB API", "权威影视元数据与多语言片名匹配"),
+            (FluentIcon.MEDIA, "ffprobe / MediaInfo", "精准探测分辨率、HDR 与音轨编码"),
+        )):
+            box = QWidget(tech)
+            panel_style(
+                box, f"aboutTechBox{idx}",
+                f"background: {UI['surface_sub_l']}; border: 1px solid {UI['divider_l']}; border-radius: {UI['radius_inner']}px;",
+                f"background: {UI['surface_sub_d']}; border: 1px solid {UI['border_d']}; border-radius: {UI['radius_inner']}px;",
+            )
+            t_row = QHBoxLayout(box)
+            t_row.setContentsMargins(12, 10, 12, 10)
+            t_row.setSpacing(10)
+            g = IconWidget(icon, box)
+            g.setFixedSize(16, 16)
+            t_row.addWidget(g, 0, Qt.AlignTop)
+            col = QVBoxLayout()
+            col.setSpacing(2)
+            col.addWidget(styled_label(box, label, size=13, weight=700))
+            desc = styled_label(box, detail, size=11, light=UI["text_sub_l"], dark=UI["text_sub_d"])
+            desc.setWordWrap(True)
+            col.addWidget(desc)
+            t_row.addLayout(col, 1)
+            tech_body.addWidget(box)
+        tech_body.addStretch(1)
+        bento_row.addWidget(tech, 4)
+
+        # Card 3: 快速链接
+        resources, res_body = self._card(page, "aboutResources", "快速链接")
+        res_body.setSpacing(2)
+        link_items = (
+            (FluentIcon.GITHUB, "GitHub 项目主页", self.PROJECT_URL),
+            (FluentIcon.DOWNLOAD, "下载最新版本", self.PROJECT_URL + "/releases/latest"),
+            (FluentIcon.HISTORY, "版本更新日志", self.PROJECT_URL + "/blob/main/CHANGELOG.md"),
+            (FluentIcon.FILTER, "可选识别规则库", self.RULES_URL),
+        )
+        for i, (icon, label, url) in enumerate(link_items):
             row = QHBoxLayout()
+            row.setContentsMargins(4, 4, 4, 4)
+            row.setSpacing(10)
             glyph = IconWidget(icon, resources)
-            glyph.setFixedSize(16, 16)
+            glyph.setFixedSize(15, 15)
             row.addWidget(glyph)
             link = HyperlinkLabel(QUrl(url), label, resources)
-            link.setMinimumHeight(36)
+            link.setMinimumHeight(34)
             row.addWidget(link, 0, Qt.AlignLeft)
             row.addStretch()
             chevron = IconWidget(FluentIcon.CHEVRON_RIGHT, resources)
             chevron.setFixedSize(12, 12)
             row.addWidget(chevron)
-            body.addLayout(row)
-        middle.addWidget(resources, 3)
-        layout.addLayout(middle)
+            res_body.addLayout(row)
+            if i < len(link_items) - 1:
+                res_body.addWidget(make_divider(resources))
+        res_body.addStretch(1)
+        bento_row.addWidget(resources, 3)
 
-        tech, body = self._card(page, "aboutComponents", "技术组件")
-        components = QHBoxLayout()
-        for label, detail in (("GuessIt", "文件名识别"), ("TMDB", "影视匹配"),
-                              ("ffprobe / MediaInfo", "媒体分析")):
-            column = QVBoxLayout()
-            column.setSpacing(3)
-            column.addWidget(styled_label(tech, label, size=14, weight=700, light="#00756b", dark="#a2ddd6"))
-            column.addWidget(styled_label(tech, detail, size=12, light="#526779", dark="#a7b9ca"))
-            components.addLayout(column, 1)
-        body.addLayout(components)
-        layout.addWidget(tech)
+        layout.addLayout(bento_row)
         layout.addStretch(1)
-
 
 def _setup_crash_protection():
     base = Path.home() / "Documents" / "Renamer"
@@ -2976,6 +3670,10 @@ def main():
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Hy360032.VideoRenamer")
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    font = QFont()
+    font.setFamilies(["Microsoft YaHei UI", "PingFang SC", "Segoe UI", "Noto Sans CJK SC", "sans-serif"])
+    font.setPixelSize(13)
+    app.setFont(font)
     icon = QIcon(str(Path(__file__).resolve().with_name("renamer.ico")))
     app.setWindowIcon(icon)
     window = MainWindow()
