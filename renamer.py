@@ -1,5 +1,6 @@
 """renamer.py 整合参考版：probe → 规则+guessit → 套模板 → 预览/执行/撤销 → TMDB 补中文名"""
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -8,8 +9,11 @@ import shutil
 import stat
 import subprocess
 import sys
-import time
 import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from uuid import uuid4
 from collections import defaultdict
 from fractions import Fraction
@@ -128,30 +132,145 @@ def _cn_to_int(s):
     return total + unit
 
 
-def load_rules(path):
+REMOTE_PREFIXES = ("http://", "https://")
+REMOTE_TIMEOUT = 10
+REMOTE_MAX_BYTES = 4 * 1024 * 1024
+
+
+def is_remote_source(source):
+    """规则来源是否为 http/https 远程地址。"""
+    return bool(source) and str(source).strip().lower().startswith(REMOTE_PREFIXES)
+
+
+def _rule_cache_dir():
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    cache = Path(base) / "Pianjian" / "rules_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    return cache
+
+
+def _cache_file(url, suffix):
+    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+    return _rule_cache_dir() / (digest + suffix)
+
+
+def _decode_text(raw):
+    for encoding in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    raise RuntimeError("规则文件编码无法识别，请使用 UTF-8")
+
+
+def _reject_html(text, url):
+    head = text.lstrip()[:200].lower()
+    if head.startswith("<!doctype html") or head.startswith("<html"):
+        raise RuntimeError(f"该地址返回的是网页而不是规则文件：{url}")
+
+
+def fetch_remote_text(url, *, timeout=REMOTE_TIMEOUT, max_bytes=REMOTE_MAX_BYTES,
+                      cache_file=None, retries=1):
+    """下载远程文本，失败时回退到上一次成功的缓存副本。
+
+    返回 (text, info)。info["source"] 为 "remote"（下载成功）或 "cache"（用缓存）。
+    """
+    error = None
+    for _attempt in range(retries + 1):
+        try:
+            request = urllib.request.Request(url, headers={
+                "User-Agent": "Pianjian/rules (+https://github.com/Hy360032/video-renamer)",
+                "Accept": "text/plain, application/x-yaml, */*",
+            })
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise RuntimeError(f"远程文件过大（超过 {max_bytes // 1024} KB）：{url}")
+            text = _decode_text(raw)
+            _reject_html(text, url)
+            if cache_file is not None:
+                try:
+                    tmp = cache_file.with_suffix(cache_file.suffix + ".tmp")
+                    tmp.write_text(text, encoding="utf-8")
+                    os.replace(tmp, cache_file)
+                except OSError:
+                    pass
+            return text, {"source": "remote", "url": url, "bytes": len(raw)}
+        except (urllib.error.URLError, urllib.error.HTTPError, OSError, RuntimeError) as exc:
+            error = exc
+    if cache_file is not None and cache_file.is_file():
+        try:
+            return cache_file.read_text(encoding="utf-8-sig"), {
+                "source": "cache", "url": url, "error": str(error),
+                "mtime": cache_file.stat().st_mtime,
+            }
+        except OSError:
+            pass
+    raise RuntimeError(f"远程规则获取失败：{url}（{error}）")
+
+
+def read_source_text(source):
+    """读取规则来源（本地文件或远程 URL），返回 (text, info)。"""
+    if not source:
+        return "", {"source": "empty", "label": "未设置（使用内置默认）"}
+    target = str(source).strip()
+    if is_remote_source(target):
+        suffix = Path(urllib.parse.urlparse(target).path).suffix.lower() or ".txt"
+        return fetch_remote_text(target, cache_file=_cache_file(target, suffix))
+    local = Path(target).expanduser()
+    if not local.is_file():
+        raise RuntimeError(f"找不到规则文件：{target}")
+    return local.read_text(encoding="utf-8-sig"), {"source": "local", "path": str(local),
+                                                   "label": f"本地文件 {local.name}"}
+
+
+def _parse_rules(text):
     rules = []
-    with io.open(path, encoding="utf-8") as f:
-        for ln in f:
-            s = ln.strip()
-            if not s or s.startswith("#"):
-                continue
-            if " => " in s:
-                left, right = s.split(" => ", 1)
-                rules.append((left, right))
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if " => " in s:
+            left, right = s.split(" => ", 1)
+            rules.append((left, right))
     return rules
+
+
+def load_rules(source):
+    """加载识别规则；source 可为本地路径或 http(s) 地址。"""
+    text, _info = read_source_text(source)
+    return _parse_rules(text)
 
 
 def load_recognition(rules_path=None, options_path=None):
     rules = load_rules(rules_path) if rules_path else []
     cfg = {}
     if options_path:
-        with open(options_path, encoding="utf-8-sig") as f:
-            cfg = yaml.safe_load(f)
+        text, _info = read_source_text(options_path)
+        cfg = yaml.safe_load(text)
         if cfg is None:
             cfg = {}
         if not isinstance(cfg, dict):
             raise ValueError(f"GuessIt 配置须为 YAML 映射：{options_path}")
     return rules, cfg
+
+
+def describe_source(source, kind="rules"):
+    """读取来源并返回摘要，供设置页“检查规则来源”使用。"""
+    text, info = read_source_text(source)
+    if info.get("source") == "empty":
+        return {"label": "未设置（使用内置默认）", "warning": None, "info": info}
+    if kind == "options":
+        cfg = yaml.safe_load(text) or {}
+        if not isinstance(cfg, dict):
+            raise ValueError("GuessIt 配置须为 YAML 映射")
+        label = f"{info.get('label', info['source'])} · {len(cfg)} 个配置段"
+    else:
+        label = f"{info.get('label', info['source'])} · {len(_parse_rules(text))} 条规则"
+    warning = None
+    if info["source"] == "cache":
+        warning = f"远程获取失败，已使用缓存（{info.get('error', '')}）"
+    return {"label": label, "warning": warning, "info": info}
 
 
 def _expand(repl, m):
