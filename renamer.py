@@ -442,7 +442,12 @@ def fmt_bit_depth(pix_fmt, bits):
 def fmt_audio_codec(raw, profile, channels):
     if not raw:
         return ""
-    tag = {"aac": "AAC", "ac3": "AC3", "eac3": "EAC3", "dts": "DTS",
+    raw = raw.strip().lower()
+    # ffprobe and MediaInfo use different names for the same Dolby formats.
+    raw = {"ac-3": "ac3", "dd": "ac3", "dolby digital": "ac3",
+           "e-ac-3": "eac3", "e-ac3": "eac3", "eac-3": "eac3",
+           "ddp": "eac3", "dd+": "eac3", "dolby digital plus": "eac3"}.get(raw, raw)
+    tag = {"aac": "AAC", "ac3": "AC3", "eac3": "DDP", "dts": "DTS",
            "truehd": "TrueHD", "flac": "FLAC", "opus": "Opus", "mp3": "MP3"}.get(raw, raw.upper())
     if raw == "dts":
         p = (profile or "").upper()
