@@ -1,7 +1,7 @@
 """Build the single-file Windows desktop release without unused Qt modules."""
 import argparse
 from pathlib import Path
-from shutil import copyfile, copyfileobj
+from shutil import copyfile, copyfileobj, copytree
 from tempfile import TemporaryDirectory
 
 from PyInstaller.__main__ import run
@@ -15,7 +15,7 @@ EXCLUDED = (
 )
 
 
-def build(output):
+def build(output, *, onedir=False):
     root = Path(__file__).resolve().parent
     icon = root / 'renamer.ico'
     output = output.resolve()
@@ -25,8 +25,8 @@ def build(output):
         stage = Path(tmp)
         copyfile(icon, stage / icon.name)
         run([
-            '--onefile', '--noconsole', '--noupx', '--log-level', 'WARN',
-            '--name', output.stem, '--specpath', tmp,
+            '--onedir' if onedir else '--onefile', '--noconsole', '--noupx', '--log-level', 'WARN',
+            '--name', output.name if onedir else output.stem, '--specpath', tmp,
             '--workpath', str(stage / 'work'), '--distpath', str(stage / 'dist'),
             '--paths', str(root), '--icon', str(icon), '--add-data=renamer.ico:.',
             '--hidden-import', 'PySide6.QtSvg',
@@ -39,6 +39,14 @@ def build(output):
             str(root / 'renamer_clone.py'),
         ])
         source = stage / 'dist' / output.name
+        if onedir:
+            bundled = source / '_internal'
+            assert (source / (output.name + '.exe')).is_file(), 'Launcher missing'
+            assert any(bundled.rglob('mediainfo.dll')), 'MediaInfo DLL missing'
+            assert (bundled / icon.name).read_bytes() == icon.read_bytes(), 'Window icon missing'
+            copytree(source, output)
+            print(f'{output}: portable directory')
+            return
         archive = CArchiveReader(str(source))
         names = [n.replace(chr(92), '/').lower() for n in archive.toc]
         assert not any('webengine' in n or n.startswith(('numpy/', 'numpy.libs/', 'pil/')) for n in names)
@@ -52,7 +60,8 @@ def build(output):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path, help='Path to a new .exe file')
+    parser.add_argument('--onedir', action='store_true', help='Build a portable folder without unpacking at startup')
     args = parser.parse_args()
-    if args.output.suffix.lower() != '.exe':
+    if not args.onedir and args.output.suffix.lower() != '.exe':
         parser.error('output must end in .exe')
-    build(args.output)
+    build(args.output, onedir=args.onedir)
