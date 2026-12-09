@@ -43,6 +43,7 @@ import renamer
 
 
 APP_NAME = "片鉴"
+APP_VERSION = "1.5.3"
 SAMPLE = {
     "{Title_CN}": "盗梦空间",
     "{Title_EN}": "Inception",
@@ -3506,7 +3507,7 @@ class AboutInterface(QWidget):
         title_line = QHBoxLayout()
         title_line.setSpacing(10)
         title_line.addWidget(styled_label(hero, APP_NAME, size=26, weight=800))
-        ver_pill = pill_badge(hero, "v1.4.1")
+        ver_pill = pill_badge(hero, f"v{APP_VERSION}")
         title_line.addWidget(ver_pill, 0, Qt.AlignVCenter)
         title_line.addStretch(1)
         brand_col.addLayout(title_line)
