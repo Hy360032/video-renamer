@@ -978,5 +978,37 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(len(renamer.read_history(self.history)), 2)
 
 
+    def test_fmt_fps_rounds_to_integer(self):
+        self.assertEqual([renamer.fmt_fps(x) for x in (29.97, 23.976, 50.0, 59.94)],
+                         ['30fps', '24fps', '50fps', '60fps'])
+
+    def test_season_root_archive_does_not_nest_inside_season(self):
+        root = self.root / '视频' / '房屋大救兵'
+        season = root / 'Season 1'
+        season.mkdir(parents=True)
+        video = season / '房屋大救兵.S01E01.mkv'
+        video.write_bytes(b'video')
+        title, year, tmdbid = '房屋大救兵', 2019, 117139
+        repair = {}
+        directory = renamer.media_folder(video, title, year, tmdbid, season=1,
+            season_template='Season {season}', template='{title}{year_tag}{tmdb_tag}',
+            fields={'title': title, 'year': str(year), 'tmdbid': str(tmdbid)}, repair=repair)
+        self.assertEqual(directory, self.root / '视频' / '房屋大救兵 (2019) {tmdb-117139}' / 'Season 1')
+        self.assertEqual(repair, {'old': str(root), 'new': str(self.root / '视频' / '房屋大救兵 (2019) {tmdb-117139}')})
+
+    def test_existing_sibling_archive_receives_remaining_season(self):
+        canonical = self.root / '视频' / '房屋大救兵 (2019) {tmdb-117139}'
+        (canonical / 'Season 1').mkdir(parents=True)
+        season = self.root / '视频' / '房屋大救兵' / 'Season 2'
+        season.mkdir(parents=True)
+        video = season / '房屋大救兵.S02E01.mkv'
+        video.write_bytes(b'video')
+        repair = {}
+        directory = renamer.media_folder(video, '房屋大救兵', 2019, 117139, season=2,
+            season_template='Season {season}', template='{title}{year_tag}{tmdb_tag}',
+            fields={'title': '房屋大救兵', 'year': '2019', 'tmdbid': '117139'}, repair=repair)
+        self.assertEqual(directory, canonical / 'Season 2')
+        self.assertEqual(repair, {})
+
 if __name__ == '__main__':
     unittest.main()
