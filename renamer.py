@@ -425,7 +425,7 @@ def infer_blu_ray(probed, parsed=None):
 
 
 def fmt_fps(fps):
-    return f"{fps:g}fps" if fps else ""
+    return f"{round(fps)}fps" if fps else ""
 
 
 def fmt_bit_depth(pix_fmt, bits):
@@ -592,6 +592,23 @@ def remap_archive_path(path, old, new):
     return new / path.relative_to(old) if path.is_relative_to(old) else path
 
 
+def _matching_archive_sibling(show_root, tmdbid, name=''):
+    try:
+        siblings = [p for p in show_root.parent.iterdir()
+                    if p.is_dir() and not p.is_symlink() and not p.is_junction()]
+    except OSError:
+        return None
+    if tmdbid:
+        for p in siblings:
+            m = re.search(r'\{tmdb-([1-9][0-9]*)\}$', p.name, re.I)
+            if m and m.group(1) == tmdbid:
+                return p
+    for p in siblings:
+        if name and os.path.normcase(p.name) == os.path.normcase(name):
+            return p
+    return None
+
+
 def media_folder(source, title, year=None, tmdbid=None, *, template=DEFAULT_FOLDER_TEMPLATE,
                  title_cn='', title_en='', season=None, season_template=DEFAULT_SEASON_TEMPLATE, fields=None, repair=None, retitle=False):
     source = Path(source)
@@ -606,6 +623,15 @@ def media_folder(source, title, year=None, tmdbid=None, *, template=DEFAULT_FOLD
                      if os.path.normcase(parent.name) == os.path.normcase(name)), None)
     tagged, existing_id = archive_tag(source)
     same_id = tagged is not None and str(existing_id) == tmdbid
+    season_parent = None
+    if season is not None and source.parent != source.parent.parent:
+        m = re.fullmatch(r'(?:Season\s*0*([0-9]+)|第0*([0-9]+)季|S0*([0-9]+))', source.parent.name, re.I)
+        if m and int(next(x for x in m.groups() if x is not None)) == season:
+            season_parent = source.parent.parent
+    if not same_id and season_parent is not None:
+        sibling = _matching_archive_sibling(season_parent, tmdbid, name)
+        if sibling is not None:
+            tagged, same_id = sibling, True
     root = matching or source.parent / name
     if same_id:
         root = tagged
@@ -627,6 +653,10 @@ def media_folder(source, title, year=None, tmdbid=None, *, template=DEFAULT_FOLD
         candidates = [p for p in tagged.iterdir() if p.is_dir() and re.fullmatch(r'Season\s*0*' + str(season), p.name, re.I)] if tagged.is_dir() else []
         if len(candidates) == 1 and not (tagged / season_name).exists():
             season_name = candidates[0].name
+    elif season_parent is not None:
+        root = season_parent.with_name(name)
+        if repair is not None and os.path.normcase(season_parent.name) != os.path.normcase(name):
+            repair.update(old=str(season_parent), new=str(root))
     return root / season_name
 
 
