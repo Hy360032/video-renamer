@@ -43,7 +43,7 @@ import renamer
 
 
 APP_NAME = "片鉴"
-APP_VERSION = "1.5.3"
+APP_VERSION = "1.5.4"
 SAMPLE = {
     "{Title_CN}": "盗梦空间",
     "{Title_EN}": "Inception",
