@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.5 — 2026-12-26
+- `Ultra HD Blu-ray` 单独输出 `Ultra HD BluRay`（不并入 `BluRay`）；普通 Blu-ray 输出 `BluRay`；`{release_type}` 标签加入模板下拉并纳入默认模板，可用 `{resourceType}.{release_type}` 输出 `BluRay.REMUX` / `Ultra HD BluRay.REMUX`。
+- 文件名已有 BluRay 时仍用探针（无损音轨 + 码率）判断 REMUX；不再因已识别到来源就跳过。修复 MediaInfo 的 DTS-HD MA 无损音轨识别。
+- 归档时改根目录名被 Windows 拒绝（被占用）时，改为新建目标目录并逐项移入原目录的子目录，撤销也支持这套流程。
+- 预览的「可执行」不再把新旧路径相同的条目算进去：显示「无需改名」，不再出现「可执行 40 / 成功 20 跳过 20」。
+- 撤销只选择当前目录相关的历史批次，不再翻出无关旧批次的路径而报 FileNotFoundError。
+
 ## 1.5.4 — 2026-12-26
 - 帧率只保留整数（四舍五入）：29.97fps → 30fps，23.976fps → 24fps。
 - 修复 `剧名\Season N` 目录结构在归档时重复套出 `Season N\片名 (年份) {tmdb-ID}\Season N` 的问题；整根目录一次归档时改名根目录，已有同名 TMDB 归档目录时合并到对应季。
