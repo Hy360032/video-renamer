@@ -1010,5 +1010,19 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(directory, canonical / 'Season 2')
         self.assertEqual(repair, {})
 
+    def test_bluray_release_type_and_probe_remux_inference(self):
+        from renamer_clone import HomeInterface
+        self.assertEqual(renamer.fmt_resource_type('Ultra HD Blu-ray'), 'Ultra HD BluRay')
+        self.assertEqual(renamer.fmt_resource_type('Blu-ray'), 'BluRay')
+        self.assertEqual(renamer.infer_blu_ray({'audio_codec_raw': 'dts', 'audio_profile': 'MA / Core',
+            'resolution': '2160p', 'video_bitrate': 60000000}), 'REMUX')
+        item = {'parsed': {'source': 'Blu-ray', 'release_type': ''},
+                'probed': {'audio_codec_raw': 'dts', 'audio_profile': 'MA / Core',
+                           'resolution': '1080p', 'video_bitrate': 30000000}}
+        home = SimpleNamespace(plan=[item], _rerender_item=lambda it: None)
+        HomeInterface._apply_blu_ray_inference(home)
+        self.assertEqual(item['parsed']['release_type'], 'REMUX')
+        self.assertEqual(item['parsed']['source'], 'Blu-ray')
+
 if __name__ == '__main__':
     unittest.main()
