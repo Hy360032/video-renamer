@@ -43,7 +43,7 @@ import renamer
 
 
 APP_NAME = "片鉴"
-APP_VERSION = "1.5.4"
+APP_VERSION = "1.5.5"
 SAMPLE = {
     "{Title_CN}": "盗梦空间",
     "{Title_EN}": "Inception",
@@ -60,6 +60,7 @@ SAMPLE = {
     "{ext}": ".mkv",
     "{fps}": "23.976fps",
     "{bit_depth}": "10-bit",
+    "{release_type}": "REMUX",
 }
 
 NETWORK_SOURCE_MAP = {
@@ -1571,7 +1572,8 @@ class HomeInterface(QWidget):
         self._preview_controls = self._control_values()
         self._fill_table(self.plan)
         conflicts = renamer.batch_conflicts(self.plan)
-        ok = sum(1 for row, p in enumerate(self.plan) if "error" not in p and not p.get("naming_error") and row not in conflicts)
+        ok = sum(1 for row, p in enumerate(self.plan) if "error" not in p and not p.get("naming_error") and row not in conflicts
+                 and self._path_key(p.get("new")) != self._path_key(p.get("old")))
         self.status_label.setText(f"预览完成：{ok}/{len(self.plan)} 个可重命名")
         self.win.notify("success", "预览完成", f"{ok}/{len(self.plan)} 个文件", self)
         issues = LogIssues()
@@ -1651,6 +1653,8 @@ class HomeInterface(QWidget):
             elif parsed.get("episode") is not None:
                 ep = f"E{int(parsed['episode']):02d}"
             src = renamer.fmt_resource_type(parsed.get("source"))
+            if parsed.get("release_type") == "REMUX":
+                src = (src + " REMUX").strip()
             vid = renamer.fmt_video_codec(probed.get("video_codec_raw"), parsed.get("original_name", ""))
             aud = renamer.fmt_audio_codec(probed.get("audio_codec_raw"), probed.get("audio_profile"), probed.get("audio_channels"))
             self.table.setItem(row, 0, QTableWidgetItem(Path(item["old"]).name))
@@ -1667,7 +1671,8 @@ class HomeInterface(QWidget):
             outcome = item.get("rename_outcome", {})
             if outcome.get("new") != self._path_key(item.get("new")):
                 outcome = {}
-            label = outcome.get("state") or ("预览失败" if error else "命名冲突" if reason else "待改名")
+            unchanged = self._path_key(item.get("new")) == self._path_key(item.get("old"))
+            label = outcome.get("state") or ("预览失败" if error else "命名冲突" if reason else "无需改名" if unchanged else "待改名")
             status = QTableWidgetItem(label)
             status.setToolTip(renamer.redact_log(outcome.get("detail") or reason or label))
             # colour-code the status cell
@@ -1883,14 +1888,24 @@ class HomeInterface(QWidget):
             if "error" in item or "parsed" not in item:
                 continue
             parsed = item.get("parsed", {})
-            if parsed.get("source"):
+            source = str(parsed.get("source") or "")
+            if source and "blu-ray" not in source.lower() and "bluray" not in source.lower():
                 continue
-            src = renamer.infer_blu_ray(item.get("probed", {}), parsed)
-            if src:
-                parsed = dict(parsed)
-                parsed["source"] = src
-                item["parsed"] = parsed
-                self._rerender_item(item)
+            inferred = renamer.infer_blu_ray(item.get("probed", {}), parsed)
+            if not inferred:
+                continue
+            if source:
+                if inferred == "REMUX" and not parsed.get("release_type"):
+                    parsed = dict(parsed)
+                    parsed["release_type"] = "REMUX"
+                    item["parsed"] = parsed
+                    self._rerender_item(item)
+                continue
+            parsed = dict(parsed)
+            parsed["source"] = "bluray"
+            parsed["release_type"] = "REMUX" if inferred == "REMUX" else ""
+            item["parsed"] = parsed
+            self._rerender_item(item)
 
     def _apply_tmdb_pick(self, item, pick):
         parsed = dict(item.get("parsed", {}))
@@ -2638,7 +2653,7 @@ class SettingsInterface(QWidget):
     def _add_template_row(self, form, label, editor, tags):
         names = {"title": "片名", "Title_CN": "中文片名", "Title_EN": "英文片名", "Year": "年份",
                  "Season": "季号（S01）", "Episode": "集号（E01）", "season_episode": "季集", "Resolution": "分辨率",
-                 "Source": "来源", "Video_Codec": "视频编码", "HDR": "动态范围", "bit_depth": "位深", "fps": "帧率",
+                 "Source": "来源", "Video_Codec": "视频编码", "HDR": "动态范围", "bit_depth": "位深", "fps": "帧率", "release_type": "版本类型（REMUX）",
                  "Audio_Codec": "音频编码", "Audio": "音频", "Channels": "声道", "Group": "发布组", "tmdbid": "TMDB ID",
                  "year_tag": "带括号年份", "tmdb_tag": "带标记 TMDB ID", "ext": "扩展名", "season": "季号（1）", "season:02d": "两位季号（01）"}
         selector = ComboBox(editor.parentWidget())
