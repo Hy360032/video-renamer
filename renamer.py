@@ -26,7 +26,7 @@ import yaml
 from guessit import guessit
 
 FOLDER_TPL = "{title} ({year}) {{tmdb-{tmdbid}}}"
-FILE_TPL = "{title}.{year}.{season_episode}.{videoFormat}.{resourceType}.{effect}.{videoCodec}.{bit_depth}.{fps}.{audioCodec}-{releaseGroup}{fileExt}"
+FILE_TPL = "{title}.{year}.{season_episode}.{videoFormat}.{resourceType}.{release_type}.{effect}.{videoCodec}.{bit_depth}.{fps}.{audioCodec}-{releaseGroup}{fileExt}"
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".webm", ".flv"}
 SUB_EXTS = {".srt", ".ass", ".ssa", ".sub"}
 BASE = "https://api.themoviedb.org/3"
@@ -405,8 +405,13 @@ def fmt_video_codec(raw, original_filename=""):
 def fmt_resource_type(source):
     if not source:
         return ""
-    return {"web": "WEB-DL", "web-dl": "WEB-DL", "bluray": "BluRay", "blu-ray": "BluRay",
-            "remux": "Remux", "hdtv": "HDTV"}.get(str(source).lower(), str(source).upper())
+    key = str(source).lower()
+    if "ultra" in key and ("blu-ray" in key or "bluray" in key):
+        return "Ultra HD BluRay"
+    if "blu-ray" in key or "bluray" in key:
+        return "BluRay"
+    return {"web": "WEB-DL", "web-dl": "WEB-DL",
+            "remux": "Remux", "hdtv": "HDTV"}.get(key, str(source).upper())
 
 
 LOSSLESS_AUDIO_KEYS = ("dts-hd ma", "dts-hd hra", "truehd", "flac", "pcm")
@@ -416,7 +421,8 @@ def infer_blu_ray(probed, parsed=None):
     audio = (probed.get("audio_codec_raw") or "").lower()
     profile = (probed.get("audio_profile") or "").lower()
     bitrate = probed.get("video_bitrate") or probed.get("total_bitrate") or 0
-    is_lossless = any(k in audio or k in profile for k in LOSSLESS_AUDIO_KEYS)
+    is_lossless = (any(k in audio or k in profile for k in LOSSLESS_AUDIO_KEYS)
+                   or (audio == "dts" and ("ma" in profile or "hra" in profile or "high resolution" in profile)))
     if not is_lossless:
         return ""
     res = probed.get("resolution")
@@ -552,7 +558,7 @@ SYMEDIA_MOVIE_TAGS = ('production_country', 'release_type', 'edition', 'dolby_vi
 DEFAULT_SEASON_TEMPLATE = 'Season {season:02d}'
 FOLDER_FIELDS = TEMPLATE_FIELDS - {'ext', 'fileExt'}
 SHARED_TAGS = ('title', 'Title_CN', 'Title_EN', 'Year', 'Season', 'Episode', 'season_episode',
-               'Resolution', 'Source', 'Video_Codec', 'HDR', 'bit_depth', 'fps',
+               'Resolution', 'Source', 'Video_Codec', 'HDR', 'bit_depth', 'fps', 'release_type',
                'Audio_Codec', 'Audio', 'Channels', 'Group', 'tmdbid', 'year_tag', 'tmdb_tag')
 
 
@@ -1092,6 +1098,39 @@ def _change_path(old, new, kind, action, report, counts):
             counts["skipped"] += 1
             return False
         old.rename(new)
+    except PermissionError as exc:
+        # Windows may refuse to rename a folder that another process has open (for example a File Explorer window).
+        # Its children can still be moved: recreate the destination and move every child into it.
+        if old.is_dir() and kind == "目录" and not os.path.lexists(new):
+            moved = []
+            try:
+                new.mkdir()
+                for child in list(old.iterdir()):
+                    child.rename(new / child.name)
+                    moved.append(child)
+                try:
+                    old.rmdir()
+                except OSError:
+                    pass
+            except OSError as exc2:
+                for child in moved:
+                    try:
+                        child.rename(old / child.name)
+                    except OSError:
+                        break
+                try:
+                    new.rmdir()
+                except OSError:
+                    pass
+                counts["failed"] += 1
+                report("ERROR", f"{label}；失败：{type(exc2).__name__}: {exc2}")
+                return False
+            counts["changed"] += 1
+            report("INFO", f"{label}；成功（原目录被占用，已改为逐项移入）")
+            return True
+        counts["failed"] += 1
+        report("ERROR", f"{label}；失败：{type(exc).__name__}: {exc}")
+        return False
     except OSError as exc:
         counts["failed"] += 1
         report("ERROR", f"{label}；失败：{type(exc).__name__}: {exc}")
@@ -1308,8 +1347,17 @@ def undo(log_path, report=_report, *, folder=None):
     if folder is not None and not folder.is_dir():
         raise ValueError(f'撤销搜索目录不存在：{folder}')
     batches = read_history(log_path)
+    def _belongs(b):
+        if folder is None:
+            return True
+        for row in b.get('entries', []):
+            if Path(row.get('old', '')).is_relative_to(folder) or Path(row.get('new', '')).is_relative_to(folder):
+                return True
+        return any(Path(row['old']).is_relative_to(folder) or Path(row['new']).is_relative_to(folder)
+                   for row in b.get('folder_repairs', []))
     batch = next((b for b in reversed(batches) if not b.get('undo_closed')
-                  and (b.get('folder_repairs') or any(not e.get('undone') for e in b['entries']))), None)
+                  and (b.get('folder_repairs') or any(not e.get('undone') for e in b['entries']))
+                  and _belongs(b)), None)
     if batch is None:
         report("WARNING", "没有可撤销的重命名记录")
         return counts
@@ -1319,7 +1367,8 @@ def undo(log_path, report=_report, *, folder=None):
     stamp = time.strftime('%Y-%m-%d %H:%M:%S')
     entries = batch['entries']
     repairs = [(Path(row['old']), Path(row['new'])) for row in batch.get('folder_repairs', [])]
-    blocked = [(a, b) for a, b in repairs if os.path.lexists(a) or not b.is_dir() or b.is_symlink() or b.is_junction()]
+    blocked = [(a, b) for a, b in repairs if (os.path.lexists(a) and not (a.is_dir() and not any(a.iterdir())))
+               or not b.is_dir() or b.is_symlink() or b.is_junction()]
     if blocked:
         counts['skipped'] += len(blocked)
         emit('WARNING', '目录原名已占用或现目录不可用，本批未撤销')
@@ -1379,6 +1428,11 @@ def undo(log_path, report=_report, *, folder=None):
             emit('ERROR', f'扫描联动字幕失败：{current.parent}；{exc}')
     restored_folders = []
     for old, new in reversed(repairs):
+        if old.is_dir() and not any(old.iterdir()):
+            try:
+                old.rmdir()
+            except OSError:
+                pass
         if _change_path(new, old, '目录', '撤销补全', emit, counts):
             changed.append((new, old, '目录'))
             restored_folders.append((new, old))
