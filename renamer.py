@@ -898,17 +898,19 @@ def cleanup_archive_directories(records, report, moves=()):
             report('INFO', f'已清理空归档目录：{path}')
 
 
-def batch_conflicts(plan):
+def batch_conflicts(plan, *, canceled=None, check_disk=True):
     targets, sources = defaultdict(list), defaultdict(list)
     reasons = defaultdict(set)
     for i, item in enumerate(plan):
+        if canceled and canceled():
+            return {}
         if 'error' in item or item.get('naming_error'):
             continue
         for row in (item, *item.get('subs', ())):
             old, new = (os.path.normcase(os.path.abspath(row[key])) for key in ('old', 'new'))
             sources[old].append(i)
             targets[new].append(i)
-            if row is item and old != new and os.path.lexists(row['new']):
+            if check_disk and row is item and old != new and os.path.lexists(row['new']):
                 reasons[i].add(f"目标文件已存在：{Path(row['new']).name}")
     for mapping, label in ((targets, '同批目标重名'), (sources, '同批重复使用源文件')):
         for path, indexes in mapping.items():
@@ -1489,7 +1491,7 @@ def classify_media(parsed, *paths):
     return ""
 
 
-def apply_plan(plan, log_path="rename_log.json", report=_report):
+def apply_plan(plan, log_path="rename_log.json", report=_report, *, progress=None):
     started = time.perf_counter()
     counts = {"changed": 0, "skipped": 0, "failed": 0}
     batch_id = uuid4().hex[:12]
@@ -1551,6 +1553,8 @@ def apply_plan(plan, log_path="rename_log.json", report=_report):
     applied_folders = {}
     outcomes = []
     for i, item in enumerate(plan):
+        if progress:
+            progress(i + 1, len(plan), Path(item["old"]).name)
         outcome = {"old": item["old"], "new": item.get("new")}
         outcomes.append(outcome)
         if i in conflicts:
@@ -1650,7 +1654,7 @@ def _find_undo_video(recorded, folder):
     return None, f'找不到文件：{recorded}'
 
 
-def undo(log_path, report=_report, *, folder=None):
+def undo(log_path, report=_report, *, folder=None, progress=None):
     started = time.perf_counter()
     counts = {"changed": 0, "skipped": 0, "failed": 0, "outcomes": []}
     folder = Path(folder).absolute() if folder else None
@@ -1691,10 +1695,12 @@ def undo(log_path, report=_report, *, folder=None):
 
     subtitles = {os.path.normcase(str(Path(e['new']).absolute())): e for e in entries
                  if Path(e['new']).suffix.lower() in SUB_EXTS}
-    for entry in reversed(entries):
+    videos = [entry for entry in reversed(entries)
+              if not entry.get('undone') and Path(entry['new']).suffix.lower() not in SUB_EXTS]
+    for index, entry in enumerate(videos, 1):
         recorded, target = Path(entry['new']).absolute(), Path(entry['old']).absolute()
-        if entry.get('undone') or recorded.suffix.lower() in SUB_EXTS:
-            continue
+        if progress:
+            progress(index, len(videos), recorded.name)
         try:
             current, reason = _find_undo_video(recorded, folder)
         except OSError as exc:

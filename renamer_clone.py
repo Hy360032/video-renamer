@@ -1,5 +1,6 @@
 """Renamer - 完整 Fluent 版（仿 FilmNamer UI）"""
 from concurrent.futures import Future
+from copy import deepcopy
 from threading import Event, Thread
 from queue import Empty, SimpleQueue
 
@@ -43,7 +44,7 @@ import renamer
 
 
 APP_NAME = "片鉴"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 SAMPLE = {
     "{Title_CN}": "盗梦空间",
     "{Title_EN}": "Inception",
@@ -817,6 +818,13 @@ class MainWindow(FluentWindow):
         self.setMinimumSize(880, 630)
         self._init_navigation()
 
+    def closeEvent(self, event):
+        if hasattr(self, "home") and self.home.file_action_active:
+            event.ignore()
+            self.notify("warning", "文件操作进行中", "请等待文件操作和撤销记录保存完成后再关闭。", self)
+            return
+        super().closeEvent(event)
+
     def check_history_access(self):
         folder = Path(self.config.get("log_path")).absolute().parent
         location = Path(sys.executable if getattr(sys, "frozen", False) else __file__).parent
@@ -1125,6 +1133,7 @@ class HomeInterface(QWidget):
         self._preview_source = None
         self._preview_controls = None
         self._batch = None
+        self.file_action_active = False
         self._pending_batch = None
         self._batch_label = ""
         self._batch_latest = None
@@ -1458,6 +1467,8 @@ class HomeInterface(QWidget):
         self.status_label.setText("目录已修改，请预览")
 
     def _import_selection(self, *, folder="", files=()):
+        if self.file_action_active:
+            return
         self._clear_batch()
         self.selected_files = list(files)
         self.folder_edit.setText(f"已选择 {len(files)} 个文件" if files else folder)
@@ -1477,6 +1488,8 @@ class HomeInterface(QWidget):
         self._on_preview(force_read=True)
 
     def _cancel_batch(self, *, user=False):
+        if self.file_action_active:
+            return
         self._pending_batch = None
         if self._batch is not None:
             self._batch_user_canceled |= user and not self._batch[0].done()
@@ -1484,7 +1497,17 @@ class HomeInterface(QWidget):
             self.status_label.setText("已取消，等待当前操作结束")
             self.cancel_btn.hide()
 
-    def _start_batch(self, work, done, label="后台任务"):
+    def _lock_file_action(self, active):
+        self.file_action_active = active
+        self.setAcceptDrops(not active)
+        for widget in (self._import_card, self.refresh_btn):
+            widget.setEnabled(not active)
+        if isinstance(self.win, MainWindow):
+            self.win.history.setEnabled(not active)
+
+    def _start_batch(self, work, done, label="后台任务", *, file_action=False):
+        if self.file_action_active:
+            return
         if self._batch is not None:
             self._batch[1].set()
             self._pending_batch = (work, done, label)
@@ -1497,8 +1520,15 @@ class HomeInterface(QWidget):
         self._batch_user_canceled = False
         self.progress.setRange(0, 0)
         self.progress.show()
-        self.cancel_btn.show()
+        self.cancel_btn.setVisible(not file_action)
         self.apply_btn.setEnabled(False)
+        self.undo_btn.setEnabled(False)
+        self.preview_btn.setEnabled(False)
+        self.table.setEnabled(False)
+        self.search_btn.setEnabled(False)
+        self.batch_btn.setEnabled(False)
+        if file_action:
+            self._lock_file_action(True)
         self._batch_timer.start()
 
         def run():
@@ -1507,7 +1537,7 @@ class HomeInterface(QWidget):
             except Exception as exc:
                 future.set_exception(exc)
 
-        Thread(target=run, daemon=True).start()
+        Thread(target=run, daemon=not file_action).start()
 
     def _poll_batch(self):
         if self._batch is None:
@@ -1525,7 +1555,7 @@ class HomeInterface(QWidget):
             index, total, name = latest
             self.progress.setRange(0, total)
             self.progress.setValue(index)
-            self.status_label.setText(f"处理中 {index}/{total}：{name}")
+            self.status_label.setText(f"{self._batch_label} {index}/{total}：{name}")
         if not future.done():
             return
         self._batch = None
@@ -1533,6 +1563,13 @@ class HomeInterface(QWidget):
         self.progress.hide()
         self.cancel_btn.hide()
         self.apply_btn.setEnabled(True)
+        self.undo_btn.setEnabled(True)
+        self.preview_btn.setEnabled(True)
+        self.table.setEnabled(True)
+        self.search_btn.setEnabled(True)
+        self.batch_btn.setEnabled(True)
+        if self.file_action_active:
+            self._lock_file_action(False)
         pending, self._pending_batch = self._pending_batch, None
         if self._batch_user_canceled:
             if self._batch_latest:
@@ -1556,7 +1593,7 @@ class HomeInterface(QWidget):
         key = self._source_key()
         if key == self._preview_source:
             if self._batch is None:
-                self._finish_preview(self.plan)
+                self._finish_preview(deepcopy(self.plan), source_key=key)
             return
         files, folder, _ = key
         if not files and not folder:
@@ -1575,8 +1612,7 @@ class HomeInterface(QWidget):
 
         def finish(plan):
             if self._source_key() == key:
-                self._preview_source = key
-                self._finish_preview(plan, started=started)
+                self._finish_preview(plan, started=started, source_key=key)
 
         def scan(cancel, progress):
             if force_read:
@@ -1586,9 +1622,10 @@ class HomeInterface(QWidget):
         self._start_batch(scan, finish, "扫描预览")
         self.status_label.setText("正在扫描并搜索 TMDB…")
 
-    def _finish_preview(self, plan, *, started=None):
+    def _finish_preview(self, plan, *, started=None, source_key=None):
         if started is None:
             started = time.perf_counter()
+        self._preview_source = None
         self.plan = plan
         for item in self.plan:
             if "parsed" in item:
@@ -1596,11 +1633,41 @@ class HomeInterface(QWidget):
                 parsed.setdefault("_orig_episode", parsed.get("episode"))
                 item["parsed"] = parsed
         self.progress.setVisible(False)
-        self._apply_overrides()
-        self._apply_blu_ray_inference()
+        if source_key is None:
+            source_key = self._source_key()
+        self._apply_overrides(render=False)
         self._smart_prefill()
-        self._preview_controls = self._control_values()
-        conflicts = self._fill_table(self.plan)
+        controls = self._control_values()
+        group = controls[-1].lstrip("-").strip()
+        config = {key: self.win.config.get(key) for key in (
+            "movie_file_template", "tv_file_template", "template", "folder_language",
+            "movie_folder_template", "tv_folder_template", "folder_template", "season_template")}
+
+        def prepare(cancel, progress):
+            for index, item in enumerate(plan, 1):
+                if cancel():
+                    return {}
+                if "error" not in item and "parsed" in item:
+                    progress(index, len(plan), Path(item["old"]).name)
+                    if "source_reason" not in item["parsed"]:
+                        renamer.apply_source(item["parsed"], item.get("probed", {}), item["old"])
+                    HomeInterface._render_target(item, config, group)
+            return renamer.batch_conflicts(plan, canceled=cancel)
+
+        def finish(conflicts):
+            if self._source_key() == source_key and self.plan is plan:
+                if controls != self._control_values():
+                    self._finish_preview(plan, started=started, source_key=source_key)
+                else:
+                    self._preview_source = source_key
+                    self._preview_controls = controls
+                    self._show_preview(started, conflicts)
+
+        self.status_label.setText("正在检查目标文件…")
+        self._start_batch(prepare, finish, "检查目标文件")
+
+    def _show_preview(self, started, conflicts):
+        self._fill_table(self.plan, conflicts)
         same_path = lambda p: self._path_key(p.get("new")) == self._path_key(p.get("old"))
         ok = sum(1 for row, p in enumerate(self.plan) if "error" not in p and not p.get("naming_error") and row not in conflicts
                  and not same_path(p))
@@ -1638,7 +1705,7 @@ class HomeInterface(QWidget):
                      f"TMDB 未确定 {unmatched}，耗时 {time.perf_counter() - started:.2f} 秒",
                      details=rows)
 
-    def _apply_overrides(self):
+    def _apply_overrides(self, *, render=True):
         name = self.name_edit.text().strip()
         year = self.year_edit.text().strip()
         season = self.season_spin.text().strip()
@@ -1659,19 +1726,21 @@ class HomeInterface(QWidget):
             if re.fullmatch(r"-?[0-9]+", offset) and parsed.get("_orig_episode", parsed.get("episode")) is not None:
                 parsed["episode"] = int(parsed.get("_orig_episode", parsed.get("episode"))) + int(offset)
             item["parsed"] = parsed
-            self._rerender_item(item)
+            if render:
+                self._rerender_item(item)
 
-    def _fill_table(self, plan):
+    def _fill_table(self, plan, conflicts=None):
+        self.table.setUpdatesEnabled(False)
+        try:
+            return self._populate_table(plan, conflicts)
+        finally:
+            self.table.setUpdatesEnabled(True)
+
+    def _populate_table(self, plan, conflicts):
         self.table.setRowCount(0)
         self.table.setRowCount(len(plan))
-        conflicts = renamer.batch_conflicts(plan)
-        # status colour tokens (light / dark)
-        STATUS_COLORS = {
-            "已改名":   ("#d1f4ee", "#1a3d36"),
-            "待改名":   (None,      None),
-            "命名冲突": ("#fff3e0", "#3a2a10"),
-            "预览失败": ("#fdecea", "#3a1a1a"),
-        }
+        if conflicts is None:
+            conflicts = renamer.batch_conflicts(plan)
         for row, item in enumerate(plan):
             if "error" in item:
                 self.table.setItem(row, 0, QTableWidgetItem(Path(item["old"]).name))
@@ -1750,16 +1819,43 @@ class HomeInterface(QWidget):
             parents = {Path(file).absolute().parent for file in self.selected_files}
             if len(parents) == 1:
                 folder = str(next(iter(parents)))
-        search_folder = folder if folder and Path(folder).is_dir() else None
-        self._run_file_action("撤销", renamer.undo, self.win.config.get("log_path"), folder=search_folder)
+        def undo_batch(log_path, report, progress=None):
+            search_folder = folder if folder and Path(folder).is_dir() else None
+            return renamer.undo(log_path, report=report, folder=search_folder, progress=progress)
+
+        self._run_file_action("撤销", undo_batch, self.win.config.get("log_path"))
 
     def _run_file_action(self, action, callback, *args, **kwargs):
+        if self._batch is not None:
+            return
         if isinstance(self.win, MainWindow):
             if reason := self.win.check_history_access():
                 self.status_label.setText("历史目录不可写，文件操作已暂停")
                 self.status_label.setToolTip(reason)
                 QMessageBox.warning(self, "无法保存撤销记录", reason)
                 return
+        messages = []
+        started = time.perf_counter()
+        plan = self.plan
+
+        def work(cancel, progress):
+            def collect(level, message):
+                messages.append((level, message))
+
+            try:
+                counts = callback(*args, report=collect, progress=progress, **kwargs)
+            except Exception as exc:
+                return exc, {}
+            return counts, renamer.batch_conflicts(plan, check_disk=False)
+
+        def finish(result):
+            self._finish_file_action(action, started, messages, result)
+
+        self.status_label.setText(f"{action}：正在检查文件…")
+        self._start_batch(work, finish, action, file_action=True)
+
+    def _finish_file_action(self, action, started, messages, result):
+        counts, conflicts = result
         issues = LogIssues()
         batch = ""
         rows = []
@@ -1784,15 +1880,13 @@ class HomeInterface(QWidget):
             else:
                 issues.add(level, message)
 
-        label = lambda: f"{batch} {action}" if batch else action
-        started = time.perf_counter()
+        for level, message in messages:
+            collect(level, message)
+        label = f"{batch} {action}" if batch else action
         try:
-            counts = callback(*args, report=collect, **kwargs)
-        except Exception as e:
-            issues.write(self.win.log, label())
-            self.win.log_error(e)
-            self.win.notify("error", f"{action}失败", renamer.redact_log(e), self)
-        else:
+            if isinstance(counts, Exception):
+                issues.write(self.win.log, label)
+                raise counts
             outcomes = {(self._path_key(row["old"]), self._path_key(row.get("new"))): row
                         for row in counts.get("outcomes", [])}
             for item in self.plan:
@@ -1800,7 +1894,7 @@ class HomeInterface(QWidget):
                 outcome = outcomes.get((self._path_key(item["old"]), target))
                 if outcome is not None:
                     item["rename_outcome"] = dict(outcome, new=target)
-            self._fill_table(self.plan)
+            self._fill_table(self.plan, conflicts)
             changed, skipped, failed = (counts[key] for key in ("changed", "skipped", "failed"))
             level = "error" if failed else "warning" if skipped or not changed else "success"
             detail = f"成功 {changed}，跳过 {skipped}，失败 {failed}" if any((changed, skipped, failed)) else "没有文件发生变更"
@@ -1813,9 +1907,9 @@ class HomeInterface(QWidget):
                 stage = "准备目录" if failure.startswith("无法准备目标文件夹") else "改名或移动"
                 detail += f" · {stage}：" + (error[0] if error else "悬停查看失败原因")
             self.status_label.setText(f"{action}：{detail}")
-            issues.write(self.win.log, label())
+            issues.write(self.win.log, label)
             duration = counts.get("elapsed", time.perf_counter() - started)
-            self.win.log(f"{label()}结束：成功 {changed}，跳过 {skipped}，失败 {failed}，耗时 {duration:.2f} 秒",
+            self.win.log(f"{label}结束：成功 {changed}，跳过 {skipped}，失败 {failed}，耗时 {duration:.2f} 秒",
                          refresh=False, details=rows)
         finally:
             self.win.history.refresh()
@@ -1846,11 +1940,15 @@ class HomeInterface(QWidget):
         return sorted({idx.row() for idx in self.table.selectedIndexes()})
 
     def _rerender_item(self, item):
+        group = self.suffix_edit.text().strip().lstrip("-").strip()
+        HomeInterface._render_target(item, self.win.config, group)
+
+    @staticmethod
+    def _render_target(item, config, group):
         parsed = item.get("parsed", {})
         probed = item.get("probed", {})
         fields = renamer.build_fields(parsed, probed, item.get("title_cn") or "", item.get("tmdbid"),
                                       Path(item["old"]).suffix.lower(), parsed.get("original_name", Path(item["old"]).name))
-        group = self.suffix_edit.text().strip().lstrip("-").strip()
         fields.update(en_title=item.get("title_en") or parsed.get("title") or "",
                       channels=probed.get("audio_channels") or "",
                       season=renamer.fmt_episode_part("S", parsed.get("season")),
@@ -1862,7 +1960,6 @@ class HomeInterface(QWidget):
             season = parsed.get("season")
             if not isinstance(season, int) or season < 0 or media_type != "tv":
                 season = None
-            config = self.win.config
             kind = "tv" if media_type == "tv" else "movie"
             fields["year"] = year or ""
             if kind == "movie":
@@ -1941,16 +2038,6 @@ class HomeInterface(QWidget):
                 parsed["source"] = src
                 item["parsed"] = parsed
                 self._rerender_item(item)
-
-    def _apply_blu_ray_inference(self):
-        for item in self.plan:
-            if "error" in item or "parsed" not in item:
-                continue
-            parsed = item["parsed"]
-            if "source_reason" in parsed:
-                continue
-            renamer.apply_source(parsed, item.get("probed", {}), item.get("old", ""))
-            self._rerender_item(item)
 
     def _apply_tmdb_pick(self, item, pick):
         parsed = dict(item.get("parsed", {}))

@@ -17,6 +17,14 @@ class HistoryTests(unittest.TestCase):
         self.history = self.root / 'data' / 'rename_log.json'
         self.logs = []
 
+    def wait_workbench(self, home):
+        from PySide6.QtTest import QTest
+        for _ in range(500):
+            if home._batch is None:
+                return
+            QTest.qWait(10)
+        self.fail("workbench did not finish")
+
     def report(self, level, message):
         self.logs.append((level, message))
 
@@ -352,6 +360,68 @@ class HistoryTests(unittest.TestCase):
         dialog.hide()
         owner.close()
 
+    def test_slow_mount_keeps_ui_responsive_and_blocks_duplicate_writes(self):
+        import threading
+        from PySide6.QtCore import QTimer
+        from PySide6.QtTest import QTest
+        from renamer_clone import QApplication, HomeInterface
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        def noop(*args, **kwargs):
+            pass
+        page = SimpleNamespace(refresh=noop)
+        win = SimpleNamespace(config={"log_path": str(self.history)}, notify=noop, log=noop,
+                              log_error=lambda exc: self.fail(str(exc)), history=page, log_page=page)
+        home = HomeInterface(win)
+        home.plan = [self.plan(f"episode-{i}", f"renamed-{i}")[0] for i in range(22)]
+        for item in home.plan:
+            item["probed"] = {"video_codec_raw": "avc"}
+        home._preview_source = home._source_key()
+        home._preview_controls = home._control_values()
+        started = threading.Event()
+        release = threading.Event()
+        main_thread = threading.get_ident()
+        threads = []
+        rename = renamer._rename_file
+
+        def slow_rename(old, new):
+            threads.append(threading.get_ident())
+            started.set()
+            if not release.wait(3):
+                raise OSError("UI did not release the worker")
+            rename(old, new)
+
+        beats = []
+        timer = QTimer()
+        timer.timeout.connect(lambda: beats.append(home.status_label.text()))
+        with patch.object(renamer, "_rename_file", slow_rename):
+            try:
+                timer.start(10)
+                home._on_apply()
+                self.assertTrue(started.wait(2))
+                home._on_apply()
+                home._on_undo()
+                QTest.qWait(150)
+                self.assertGreater(len(beats), 2)
+                self.assertIn("1/22", home.status_label.text())
+                self.assertFalse(home.apply_btn.isEnabled())
+                self.assertFalse(home.undo_btn.isEnabled())
+                self.assertFalse(home.acceptDrops())
+            finally:
+                release.set()
+                timer.stop()
+            self.wait_workbench(home)
+            self.assertEqual(len(threads), 22)
+            self.assertEqual(len(renamer.read_history(self.history)), 1)
+            self.assertTrue(home.apply_btn.isEnabled())
+            self.assertTrue(home.acceptDrops())
+            home._on_undo()
+            self.wait_workbench(home)
+        self.assertNotIn(main_thread, threads)
+        self.assertEqual(len(threads), 44)
+        self.assertTrue(all(Path(row["old"]).exists() for row in home.plan))
+
     def test_gui_rename_progress_tracks_actual_outcomes(self):
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
         from renamer_clone import QApplication, HomeInterface
@@ -372,9 +442,11 @@ class HistoryTests(unittest.TestCase):
         home._fill_table(home.plan)
         self.assertEqual([home.table.item(i, 6).text() for i in range(2)], ['待改名', '命名冲突'])
         home._on_apply()
+        self.wait_workbench(home)
         self.assertEqual([home.table.item(i, 6).text() for i in range(2)], ['已改名', '已跳过'])
         home.folder_edit.setText(str(self.root))
         home._on_undo()
+        self.wait_workbench(home)
         self.assertEqual(home.table.item(0, 6).text(), '已撤销')
         self.assertTrue((self.root / 'a.zh.ass').exists())
 
@@ -396,6 +468,7 @@ class HistoryTests(unittest.TestCase):
                   for i, reason in enumerate((repeated_reason, repeated_reason, separate_reason))]
 
         home._finish_preview(normal + issues)
+        self.wait_workbench(home)
 
         self.assertEqual(home.table.rowCount(), 5)
         info = [message for level, message in self.logs if level == 'INFO']
@@ -435,6 +508,7 @@ class HistoryTests(unittest.TestCase):
         expected_pairs = {(item['old'], item['new']) for item in entries}
 
         home._run_file_action('重命名', renamer.apply_plan, home.plan, self.history)
+        self.wait_workbench(home)
         self.assertEqual(len(win.history.row_batches), 1)
         self.assertEqual(win.history.table.rowCount(), 2)
         batches = renamer.read_history(self.history)
@@ -443,6 +517,7 @@ class HistoryTests(unittest.TestCase):
         self.assertTrue(all(not Path(old).exists() and Path(new).exists() for old, new in expected_pairs))
 
         home._run_file_action('撤销', renamer.undo, self.history)
+        self.wait_workbench(home)
         self.assertEqual(len(win.history.row_batches), 1)
         self.assertEqual(win.history.table.rowCount(), 2)
         self.assertTrue(all(entry.get('undone') for entry in renamer.read_history(self.history)[0]['entries']))
@@ -534,6 +609,7 @@ class HistoryTests(unittest.TestCase):
             wait_batch()
             self.assertEqual(home._control_values()[:3], ('勋章另一面', '2024', '2'))
             home._on_apply()
+            self.wait_workbench(home)
             self.assertFalse(first.exists())
             home.offset_spin.setText('8')
             home._import_selection(files=[str(second)])
@@ -553,14 +629,17 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(home._control_values()[:3], ('正确剧名', '2027', '1'))
             home.offset_spin.setText('1')
             home._on_apply()
+            self.wait_workbench(home)
             self.assertTrue(second.exists())
             home.preview_btn.click()
             home.preview_btn.click()
+            wait_batch()
             self.assertEqual(search.call_count, 2)
             self.assertEqual(home.table.item(0, 1).text(), 'S01E04')
             destination = Path(home.plan[0]['new'])
             self.assertIn('正确剧名 (2027) {tmdb-777}', destination.parts)
             home._on_apply()
+            self.wait_workbench(home)
             self.assertFalse(second.exists())
             self.assertTrue(destination.exists())
 
@@ -842,12 +921,14 @@ class HistoryTests(unittest.TestCase):
         win.log = lambda *args, **kwargs: MainWindow.log(win, *args, **kwargs)
         win.log_page = LogInterface(win)
         home = HomeInterface(win)
-        home._apply_overrides = lambda: None
         home.plan = self.plan('sample-old', 'sample-new', subs=True)
         home.plan[0].update(probed={'video_codec_raw': 'hevc'}, status='matched')
         home._finish_preview(home.plan)
+        self.wait_workbench(home)
         home._run_file_action('重命名', renamer.apply_plan, home.plan, self.history)
+        self.wait_workbench(home)
         home._run_file_action('撤销', renamer.undo, self.history)
+        self.wait_workbench(home)
         page = LogInterface(win)  # Reload from disk, not from the active workbench.
         self.assertEqual(page.events.count(), 3)
         for row, (action, source, target) in enumerate((('预览完成', 'sample-old', 'sample-new'),
@@ -1173,8 +1254,8 @@ class HistoryTests(unittest.TestCase):
                 home = SimpleNamespace(plan=[item], win=SimpleNamespace(config=cfg),
                                        suffix_edit=SimpleNamespace(text=lambda: "GROUP"))
                 home._rerender_item = lambda it: HomeInterface._rerender_item(home, it)
+                renamer.apply_source(item["parsed"], item["probed"], item["old"])
                 home._rerender_item(item)
-                HomeInterface._apply_blu_ray_inference(home)
                 self.assertEqual(Path(item["new"]).name.count(".BluRay.REMUX."), 1)
             self.assertEqual(renamer.infer_blu_ray(probed), "BluRay")
             cfg.set("movie_file_template", legacy)
@@ -1189,8 +1270,7 @@ class HistoryTests(unittest.TestCase):
         item = {'parsed': {'source': 'Blu-ray', 'release_type': ''},
                 'probed': {'audio_codec_raw': 'dts', 'audio_profile': 'MA / Core',
                            'resolution': '1080p', 'video_bitrate': 30000000}}
-        home = SimpleNamespace(plan=[item], _rerender_item=lambda it: None)
-        HomeInterface._apply_blu_ray_inference(home)
+        renamer.apply_source(item["parsed"], item["probed"], "Film.BluRay.mkv")
         self.assertEqual(item['parsed']['release_type'], 'REMUX')
         self.assertEqual(item['parsed']['source'], 'Blu-ray')
 
