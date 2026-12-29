@@ -43,7 +43,7 @@ import renamer
 
 
 APP_NAME = "片鉴"
-APP_VERSION = "1.5.5"
+APP_VERSION = "1.6.0"
 SAMPLE = {
     "{Title_CN}": "盗梦空间",
     "{Title_EN}": "Inception",
@@ -95,10 +95,14 @@ class Config:
         "rules_path": "",
         "options_path": "",
         "recognition_files_optional": True,
+        "region_template_migrated": True,
+        "quick_mkv": True,
         "default_folder": "",
         "theme": "Auto",
         "suffix": "",
         "analyze_engine": "ffprobe",
+        "audio_policy": renamer.AUDIO_POLICIES[0],
+        "audio_language": "zh",
         "mediainfo_path": "",
         "ffprobe_path": "",
         "enable_tmdb_cache": False,
@@ -121,6 +125,15 @@ class Config:
                         if saved.get(key) == previous_default:
                             saved.pop(key)
                     saved["recognition_files_optional"] = True
+                if not saved.get("region_template_migrated"):
+                    previous = renamer.FILE_TPL.replace(".{region}", "")
+                    defaults = {previous}
+                    if not saved.get("release_template_migrated"):
+                        defaults.add(previous.replace(".{release_type}", ""))
+                    for key in ("template", "movie_file_template", "tv_file_template"):
+                        if saved.get(key) in defaults:
+                            saved[key] = renamer.FILE_TPL
+                    saved["region_template_migrated"] = True
                 self.data.update(saved)
         except Exception:
             pass
@@ -799,10 +812,24 @@ class MainWindow(FluentWindow):
         self._apply_theme()
         self._updateBackgroundColor()
         qconfig.themeChangedFinished.connect(self._updateBackgroundColor)
-        self.setWindowTitle(f"{APP_NAME} - 影视重命名助手")
+        self.check_history_access()
         self.resize(1240, 800)
         self.setMinimumSize(880, 630)
         self._init_navigation()
+
+    def check_history_access(self):
+        folder = Path(self.config.get("log_path")).absolute().parent
+        location = Path(sys.executable if getattr(sys, "frozen", False) else __file__).parent
+        try:
+            renamer.check_history_access(self.config.get("log_path"))
+        except OSError as exc:
+            state = "历史目录不可写"
+            reason = f"无法保存撤销记录，文件操作已暂停。\n{folder}\n{exc}\n运行位置：{location}"
+        else:
+            state = "历史目录可写"
+            reason = ""
+        self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} · {state} · {location}")
+        return reason
 
     def _apply_theme(self):
         theme = self.config.get("theme")
@@ -1121,6 +1148,7 @@ class HomeInterface(QWidget):
         layout.setSpacing(10)
 
         self.refresh_btn = PushButton(FluentIcon.SYNC, "刷新", self)
+        self.refresh_btn.setToolTip("清除媒体信息缓存并重新读取文件")
         self.refresh_btn.clicked.connect(self._refresh_batch)
         self.preview_btn = PushButton(FluentIcon.VIEW, "重新预览", self)
         self.preview_btn.setToolTip("重新计算新文件名，不改动磁盘文件")
@@ -1445,11 +1473,13 @@ class HomeInterface(QWidget):
             self._on_preview()
 
     def _source_key(self):
-        return tuple(self.selected_files), self.folder_edit.text().strip()
+        analysis = tuple(self.win.config.get(k) for k in
+                         ("analyze_engine", "mediainfo_path", "ffprobe_path", "audio_policy", "audio_language", "quick_mkv"))
+        return tuple(self.selected_files), self.folder_edit.text().strip(), analysis
 
     def _refresh_batch(self):
         self._clear_batch()
-        self._on_preview()
+        self._on_preview(force_read=True)
 
     def _cancel_batch(self, *, user=False):
         self._pending_batch = None
@@ -1526,14 +1556,14 @@ class HomeInterface(QWidget):
                 self.status_label.setText("后台任务失败")
                 self.win.notify("error", "后台任务失败", renamer.redact_log(exc), self)
 
-    def _on_preview(self):
+    def _on_preview(self, *, force_read=False):
         self.win.config.set("suffix", self.suffix_edit.text().strip())
         key = self._source_key()
         if key == self._preview_source:
             if self._batch is None:
                 self._finish_preview(self.plan)
             return
-        files, folder = key
+        files, folder, _ = key
         if not files and not folder:
             return
         self._apply_proxy()
@@ -1542,6 +1572,8 @@ class HomeInterface(QWidget):
         renamer.CACHE_HOURS = int(cfg.get("tmdb_cache_hours") or 72)
         args = (folder, cfg.get("rules_path"), cfg.get("options_path"))
         opts = dict(token=self._token(), engine=cfg.get("analyze_engine") or "ffprobe",
+                    quick=bool(cfg.get("quick_mkv")), cache_probes=True,
+                    audio_policy=cfg.get("audio_policy"), audio_language=cfg.get("audio_language") or "",
                     mediainfo_path=cfg.get("mediainfo_path") or None,
                     ffprobe_path=cfg.get("ffprobe_path") or None, files=files or None)
         started = time.perf_counter()
@@ -1551,9 +1583,12 @@ class HomeInterface(QWidget):
                 self._preview_source = key
                 self._finish_preview(plan, started=started)
 
-        self._start_batch(
-            lambda cancel, progress: renamer.plan_renames(*args, **opts, canceled=cancel, progress=progress),
-            finish, "扫描预览")
+        def scan(cancel, progress):
+            if force_read:
+                renamer._cached_probe.cache_clear()
+            return renamer.plan_renames(*args, **opts, canceled=cancel, progress=progress)
+
+        self._start_batch(scan, finish, "扫描预览")
         self.status_label.setText("正在扫描并搜索 TMDB…")
 
     def _finish_preview(self, plan, *, started=None):
@@ -1570,10 +1605,11 @@ class HomeInterface(QWidget):
         self._apply_blu_ray_inference()
         self._smart_prefill()
         self._preview_controls = self._control_values()
-        self._fill_table(self.plan)
-        conflicts = renamer.batch_conflicts(self.plan)
+        conflicts = self._fill_table(self.plan)
+        same_path = lambda p: self._path_key(p.get("new")) == self._path_key(p.get("old"))
         ok = sum(1 for row, p in enumerate(self.plan) if "error" not in p and not p.get("naming_error") and row not in conflicts
-                 and self._path_key(p.get("new")) != self._path_key(p.get("old")))
+                 and not same_path(p))
+        unchanged = sum(1 for p in self.plan if "error" not in p and not p.get("naming_error") and same_path(p))
         self.status_label.setText(f"预览完成：{ok}/{len(self.plan)} 个可重命名")
         self.win.notify("success", "预览完成", f"{ok}/{len(self.plan)} 个文件", self)
         issues = LogIssues()
@@ -1595,10 +1631,15 @@ class HomeInterface(QWidget):
             reason = item.get("error") or item.get("naming_error") or conflicts.get(index)
             if reason:
                 rows.append(f"需处理：{item['old']}；{reason}")
+            elif self._path_key(item.get("new")) == self._path_key(item.get("old")):
+                rows.append(f"无需改名：{item['old']}")
             else:
                 rows.append(f"待改名：{item['old']} → {item['new']}")
                 rows.extend(f"联动字幕：{sub['old']} → {sub['new']}" for sub in item.get("subs", ()))
-        self.win.log(f"预览完成：共 {len(self.plan)} 个文件，可执行 {ok}，需处理 {len(self.plan) - ok}，"
+            if basis := item.get("parsed", {}).get("source_reason"):
+                rows.append(f"片源依据：{basis}")
+            rows.extend(renamer.audio_details(item.get("probed") or {}))
+        self.win.log(f"预览完成：共 {len(self.plan)} 个文件，可执行 {ok}，无需改名 {unchanged}，需处理 {len(self.plan) - ok - unchanged}，"
                      f"TMDB 未确定 {unmatched}，耗时 {time.perf_counter() - started:.2f} 秒",
                      details=rows)
 
@@ -1659,7 +1700,9 @@ class HomeInterface(QWidget):
             aud = renamer.fmt_audio_codec(probed.get("audio_codec_raw"), probed.get("audio_profile"), probed.get("audio_channels"))
             self.table.setItem(row, 0, QTableWidgetItem(Path(item["old"]).name))
             self.table.setItem(row, 1, QTableWidgetItem(ep))
-            self.table.setItem(row, 2, QTableWidgetItem(src))
+            source_cell = QTableWidgetItem(src or "待确认")
+            source_cell.setToolTip(parsed.get("source_reason", src))
+            self.table.setItem(row, 2, source_cell)
             self.table.setItem(row, 3, QTableWidgetItem(vid))
             self.table.setItem(row, 4, QTableWidgetItem(aud))
             self.table.item(row, 0).setToolTip(item["old"])
@@ -1685,6 +1728,7 @@ class HomeInterface(QWidget):
                 status.setForeground(QColor("#c0392b" if not dark else "#ff9da8"))
             self.table.setItem(row, 6, status)
         self.table.resizeRowsToContents()
+        return conflicts
 
     def _control_values(self):
         return tuple(editor.text().strip() for editor in (self.name_edit, self.year_edit, self.season_spin,
@@ -1715,6 +1759,12 @@ class HomeInterface(QWidget):
         self._run_file_action("撤销", renamer.undo, self.win.config.get("log_path"), folder=search_folder)
 
     def _run_file_action(self, action, callback, *args, **kwargs):
+        if isinstance(self.win, MainWindow):
+            if reason := self.win.check_history_access():
+                self.status_label.setText("历史目录不可写，文件操作已暂停")
+                self.status_label.setToolTip(reason)
+                QMessageBox.warning(self, "无法保存撤销记录", reason)
+                return
         issues = LogIssues()
         batch = ""
         rows = []
@@ -1760,6 +1810,13 @@ class HomeInterface(QWidget):
             level = "error" if failed else "warning" if skipped or not changed else "success"
             detail = f"成功 {changed}，跳过 {skipped}，失败 {failed}" if any((changed, skipped, failed)) else "没有文件发生变更"
             self.win.notify(level, f"{action}结果", detail, self)
+            failure = next((row.get("detail") for row in counts.get("outcomes", [])
+                            if row.get("state") == "改名失败"), "")
+            self.status_label.setToolTip(renamer.redact_log(failure or detail))
+            if failure:
+                error = re.search(r"\[WinError \d+\][^:\n]*", failure)
+                stage = "准备目录" if failure.startswith("无法准备目标文件夹") else "改名或移动"
+                detail += f" · {stage}：" + (error[0] if error else "悬停查看失败原因")
             self.status_label.setText(f"{action}：{detail}")
             issues.write(self.win.log, label())
             duration = counts.get("elapsed", time.perf_counter() - started)
@@ -1828,6 +1885,13 @@ class HomeInterface(QWidget):
                 season=season, season_template=config.get("season_template") or renamer.DEFAULT_SEASON_TEMPLATE,
                 fields=fields, repair=repair,
                 retitle=bool(item.get("explicit_retitle") or (item.get("status") == "matched" and item.get("title_cn"))))
+            if existing := parsed.get("existing_season"):
+                prior = Path(existing)
+                # Only reuse padded season names when the rendered target is the same show and season.
+                if (directory.parent == prior.parent and season is not None
+                        and re.fullmatch(r"Season\s*0*" + str(season), directory.name, re.I)
+                        and re.fullmatch(r"Season\s*0*" + str(season), prior.name, re.I)):
+                    directory = prior
             tagged, existing_id = renamer.archive_tag(source)
             same_archive = tagged is not None and str(existing_id) == str(item.get("tmdbid") or parsed.get("archive_tmdbid"))
             if same_archive and not repair.get("retitle") and (repair or source.parent == tagged and directory != tagged):
@@ -1887,24 +1951,10 @@ class HomeInterface(QWidget):
         for item in self.plan:
             if "error" in item or "parsed" not in item:
                 continue
-            parsed = item.get("parsed", {})
-            source = str(parsed.get("source") or "")
-            if source and "blu-ray" not in source.lower() and "bluray" not in source.lower():
+            parsed = item["parsed"]
+            if "source_reason" in parsed:
                 continue
-            inferred = renamer.infer_blu_ray(item.get("probed", {}), parsed)
-            if not inferred:
-                continue
-            if source:
-                if inferred == "REMUX" and not parsed.get("release_type"):
-                    parsed = dict(parsed)
-                    parsed["release_type"] = "REMUX"
-                    item["parsed"] = parsed
-                    self._rerender_item(item)
-                continue
-            parsed = dict(parsed)
-            parsed["source"] = "bluray"
-            parsed["release_type"] = "REMUX" if inferred == "REMUX" else ""
-            item["parsed"] = parsed
+            renamer.apply_source(parsed, item.get("probed", {}), item.get("old", ""))
             self._rerender_item(item)
 
     def _apply_tmdb_pick(self, item, pick):
@@ -2028,6 +2078,8 @@ class HomeInterface(QWidget):
             add_menu_action(menu, "单独搜索 TMDB", lambda: self._search_single_video(rows[0]), FluentIcon.SEARCH)
             add_menu_action(menu, "查看完整内容", lambda: self._preview_single_video(rows[0]), FluentIcon.VIEW)
             menu.addSeparator()
+        if len(rows) > 1:
+            add_menu_action(menu, "批量设置片源", lambda: self._batch_set_source(rows), FluentIcon.FILTER)
         add_menu_action(menu, "批量设置季数", lambda: self._batch_set_season(rows), FluentIcon.FILTER)
         add_menu_action(menu, "批量设置集数偏移", lambda: self._batch_set_offset(rows), FluentIcon.EDIT)
         add_menu_action(menu, "目标映射 (E?→E?)", lambda: self._batch_map_offset(rows), FluentIcon.SYNC)
@@ -2047,6 +2099,10 @@ class HomeInterface(QWidget):
         original.setText(Path(item['old']).name)
         original.setReadOnly(True)
         form.addRow("原文件", original)
+        source_box = ComboBox(dialog)
+        source_box.addItems(["自动识别", *renamer.SOURCE_CHOICES])
+        source_box.setCurrentText(parsed.get("source_override") or "自动识别")
+        form.addRow("片源", source_box)
         editors = {}
         keys = (("title_cn", "中文名"), ("title_en", "英文名"), ("year", "年份"),
                 ("season", "季数"), ("episode", "集数"))
@@ -2071,6 +2127,11 @@ class HomeInterface(QWidget):
                     QMessageBox.warning(dialog, "无法保存", "年份请填 4 位数字；季数和集数请填非负整数，或留空")
                     return
                 parsed[key] = int(raw) if raw else None
+            if source_box.currentIndex() > 0:
+                parsed["source_override"] = source_box.currentText()
+            else:
+                parsed.pop("source_override", None)
+            renamer.apply_source(parsed, item.get("probed", {}), item["old"])
             parsed["_orig_episode"] = parsed["episode"]
             item.update(parsed=parsed, title_cn=values["title_cn"] or values["title_en"],
                         title_en=values["title_en"], status="手动编辑")
@@ -2159,6 +2220,20 @@ class HomeInterface(QWidget):
 
         dialog.yesButton.clicked.connect(copy_content)
         dialog.exec()
+
+    def _batch_set_source(self, rows):
+        choice, ok = QInputDialog.getItem(self, "批量设置片源", "片源", ["自动识别", *renamer.SOURCE_CHOICES], 0, False)
+        if not ok:
+            return
+        for row in rows:
+            item = self.plan[row]
+            if "parsed" not in item:
+                continue
+            parsed = item["parsed"]
+            parsed["source_override"] = "" if choice == "自动识别" else choice
+            renamer.apply_source(parsed, item.get("probed", {}), item["old"])
+            self._rerender_item(item)
+        self._fill_table(self.plan)
 
     def _batch_set_season(self, rows):
         season, ok = QInputDialog.getInt(self, "批量设置季数", "季数（0=特别篇）", 1, 0, 99)
@@ -2465,6 +2540,21 @@ class SettingsInterface(QWidget):
             form, tab_media, "ffprobe 路径", "ffprobe_path", "留空从 PATH 自动查找", "程序 (*.exe)")
         self.mediainfo_path, self.mediainfo_browse = self._add_engine_path(
             form, tab_media, "MediaInfo 路径", "mediainfo_path", "留空使用内置库，可指定 CLI 或 DLL", "MediaInfo (*.exe *.dll)")
+        self.quick_mkv = SwitchButton(tab_media)
+        self.quick_mkv.setChecked(bool(self.win.config.get("quick_mkv")))
+        self.quick_mkv.setToolTip("MediaInfo 内置库或 DLL 优先少量读取 MKV，关键信息不足时自动完整分析。适合 CD2 挂载盘。")
+        form.addRow("MKV 快速读取", self.quick_mkv)
+        self.audio_policy = ComboBox(tab_media)
+        self.audio_policy.addItems(list(renamer.AUDIO_POLICIES))
+        self.audio_policy.setCurrentText(self.win.config.get("audio_policy") or renamer.AUDIO_POLICIES[0])
+        form.addRow("音轨选择", self.audio_policy)
+        self.audio_language = LineEdit(tab_media)
+        self.audio_language.setPlaceholderText("语言代码，如 zh、en、ja、yue")
+        self.audio_language.setText(self.win.config.get("audio_language") or "zh")
+        self.audio_language.setEnabled(self.audio_policy.currentText() == "指定语言优先")
+        self.audio_policy.currentTextChanged.connect(
+            lambda policy: self.audio_language.setEnabled(policy == "指定语言优先"))
+        form.addRow("优先语言", self.audio_language)
         media_box.addWidget(c_media)
         media_box.addStretch(1)
 
@@ -2631,7 +2721,7 @@ class SettingsInterface(QWidget):
     def _update_engine_paths(self, engine):
         for widget in (self.ffprobe_path, self.ffprobe_browse):
             widget.setEnabled(engine == "ffprobe")
-        for widget in (self.mediainfo_path, self.mediainfo_browse):
+        for widget in (self.mediainfo_path, self.mediainfo_browse, self.quick_mkv):
             widget.setEnabled(engine == "mediainfo")
 
     @staticmethod
@@ -2651,7 +2741,7 @@ class SettingsInterface(QWidget):
         return value
 
     def _add_template_row(self, form, label, editor, tags):
-        names = {"title": "片名", "Title_CN": "中文片名", "Title_EN": "英文片名", "Year": "年份",
+        names = {"region": "地区版本", "title": "片名", "Title_CN": "中文片名", "Title_EN": "英文片名", "Year": "年份",
                  "Season": "季号（S01）", "Episode": "集号（E01）", "season_episode": "季集", "Resolution": "分辨率",
                  "Source": "来源", "Video_Codec": "视频编码", "HDR": "动态范围", "bit_depth": "位深", "fps": "帧率", "release_type": "版本类型（REMUX）",
                  "Audio_Codec": "音频编码", "Audio": "音频", "Channels": "声道", "Group": "发布组", "tmdbid": "TMDB ID",
@@ -2690,7 +2780,7 @@ class SettingsInterface(QWidget):
             fields.update(title_cn="不为人知的故事", title_en="The Story Untold", year=2026, tmdbid=292044,
                           season="S01", episode="E03", season_episode="S01E03")
         else:
-            fields.update(production_country="US", dynamic_range="HDR10")
+            fields.update(region="GER", production_country="US", dynamic_range="HDR10")
         title = fields['title_en' if self.folder_lang_combo.currentText() == "EN" else 'title_cn']
         file_edit, folder_edit, *_ = self.naming_editors[kind]
         folder = renamer.media_folder(Path('sample.mkv'), title, fields['year'], fields['tmdbid'], fields=fields,
@@ -2738,6 +2828,9 @@ class SettingsInterface(QWidget):
                 raise ValueError("缓存有效期须为正整数小时")
             hours = int(raw_hours)
             engine = self.engine_combo.currentText()
+            language = self.audio_language.text().strip().lower()
+            if self.audio_policy.currentText() == "指定语言优先" and not re.fullmatch("[a-z]{2,3}", language):
+                raise ValueError("请输入两位或三位语言代码，如 zh、en、ja、yue")
             field = self.ffprobe_path if engine == "ffprobe" else self.mediainfo_path
             path_text = field.text().strip()
             if path_text:
@@ -2761,10 +2854,13 @@ class SettingsInterface(QWidget):
                        proxy_enabled=self.proxy_switch.isChecked(), proxy_host=self.proxy_host.text().strip(),
                        rules_path=self.rules_edit.text().strip(), options_path=self.options_edit.text().strip(),
                        theme=self.theme_combo.currentText(), season_template=self.season_template_edit.text().strip(),
+                       quick_mkv=self.quick_mkv.isChecked(),
+                       audio_policy=self.audio_policy.currentText(), audio_language=language,
                        analyze_engine=engine, mediainfo_path=self.mediainfo_path.text().strip(),
                        ffprobe_path=self.ffprobe_path.text().strip(), enable_tmdb_cache=self.cache_switch.isChecked(),
                        tmdb_cache_hours=hours, folder_language=self.folder_lang_combo.currentText())
-        labels = {"season_template": "季目录模板", "folder_language": "文件夹片名语言",
+        labels = {"quick_mkv": "MKV 快速读取", "audio_policy": "音轨选择", "audio_language": "优先语言",
+                  "season_template": "季目录模板", "folder_language": "文件夹片名语言",
                   "analyze_engine": "媒体分析引擎", "mediainfo_path": "MediaInfo 路径", "ffprobe_path": "ffprobe 路径"}
         for kind, (file_edit, folder_edit, *_) in self.naming_editors.items():
             name = "电视剧" if kind == "tv" else "电影"
@@ -3660,8 +3756,8 @@ class AboutInterface(QWidget):
 
 def _setup_crash_protection():
     base = Path.home() / "Documents" / "Renamer"
-    base.mkdir(parents=True, exist_ok=True)
     try:
+        base.mkdir(parents=True, exist_ok=True)
         faulthandler.enable(open(base / "fault.log", "w", encoding="utf-8"))
     except Exception:
         pass

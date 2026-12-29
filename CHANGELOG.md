@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.0 — 2026-12-29
+
+- 改进 MediaInfo 和 ffprobe 的音轨识别，支持 DTS-HD MA、DTS-HD HRA、DTS:X、TrueHD 和 Atmos 等标记。可按音质、默认轨、第一轨或指定语言选择音轨，预览日志记录选择结果。
+- 综合视频轨蓝光标记、文件名、内嵌标题和上级目录判断片源。来源列显示判断依据，支持单条或批量指定片源。补齐旧版默认模板中的 `{region}` 和 `{release_type}`，保留 GER 等地区版本及 REMUX 标记。
+- 增加 MediaInfo 的 MKV 快速读取和会话缓存。关键信息不足时回退到完整分析，点击「刷新」可强制重读。
+- 改进挂载盘归档。散集可复用唯一匹配的已有剧集目录，遇到 WinError 50 时尝试分步改名与移动。标题栏显示运行位置和历史目录写入状态，改名与撤销前检查历史目录。
+- Windows 正式版提供单文件 `Pianjian-v1.6.0.exe`，内含 MediaInfo。
+
 ## 1.5.5 — 2026-12-26
 - `Ultra HD Blu-ray` 单独输出 `Ultra HD BluRay`（不并入 `BluRay`）；普通 Blu-ray 输出 `BluRay`；`{release_type}` 标签加入模板下拉并纳入默认模板，可用 `{resourceType}.{release_type}` 输出 `BluRay.REMUX` / `Ultra HD BluRay.REMUX`。
 - 文件名已有 BluRay 时仍用探针（无损音轨 + 码率）判断 REMUX；不再因已识别到来源就跳过。修复 MediaInfo 的 DTS-HD MA 无损音轨识别。

@@ -9,7 +9,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -17,16 +16,18 @@ import urllib.request
 from uuid import uuid4
 from collections import defaultdict
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from string import Formatter
 
 import requests
 import yaml
+from babelfish import Language, LanguageReverseError
 from guessit import guessit
 
 FOLDER_TPL = "{title} ({year}) {{tmdb-{tmdbid}}}"
-FILE_TPL = "{title}.{year}.{season_episode}.{videoFormat}.{resourceType}.{release_type}.{effect}.{videoCodec}.{bit_depth}.{fps}.{audioCodec}-{releaseGroup}{fileExt}"
+FILE_TPL = "{title}.{year}.{region}.{season_episode}.{videoFormat}.{resourceType}.{release_type}.{effect}.{videoCodec}.{bit_depth}.{fps}.{audioCodec}-{releaseGroup}{fileExt}"
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".webm", ".flv"}
 SUB_EXTS = {".srt", ".ass", ".ssa", ".sub"}
 BASE = "https://api.themoviedb.org/3"
@@ -70,10 +71,11 @@ def _has_side_data(streams, *needles):
 def probe(path, ffprobe_path=None):
     data = _run_ffprobe(path, ffprobe_path)
     video = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), None)
-    audio = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
     fmt = data.get("format", {})
     if video is None:
         raise RuntimeError("no video stream")
+    tags = {key.upper(): value for key, value in (video.get("tags") or {}).items()}
+    container_tags = {key.upper(): value for key, value in (fmt.get("tags") or {}).items()}
     width = int(video.get("width", 0) or 0)
     ct = (video.get("color_transfer") or "").lower()
     dovi = _has_side_data(data.get("streams", []), "dovi", "dolby vision")
@@ -90,8 +92,6 @@ def probe(path, ffprobe_path=None):
         hdr = "HLG"
     else:
         hdr = "SDR"
-    a_codec = (audio.get("codec_name") or "").lower() if audio else ""
-    channels = (audio or {}).get("channels")
     return {
         "resolution": "2160p" if width >= 3000 else "1080p" if width >= 1400 else "720p" if width >= 900 else "480p" if width >= 640 else f"{width}p",
         "width": width,
@@ -99,11 +99,12 @@ def probe(path, ffprobe_path=None):
         "hdr": hdr,
         "video_codec_raw": (video.get("codec_name") or "").lower(),
         "frame_rate": round(fps, 3) if (fps := _frac_to_float(video.get("avg_frame_rate"))) is not None else None,
-        "audio_codec_raw": a_codec,
-        "audio_profile": (audio or {}).get("profile") or "",
-        "audio_channels": {8: "7.1", 7: "6.1", 6: "5.1", 5: "5.0", 4: "4.0", 3: "2.1", 2: "2.0", 1: "1.0"}.get(channels, ""),
+        **_audio_fields([_ff_audio(stream) for stream in data.get("streams", []) if stream.get("codec_type") == "audio"], "ffprobe"),
         "pix_fmt": video.get("pix_fmt"),
         "bits_per_raw_sample": video.get("bits_per_raw_sample"),
+        "source_titles": [container_tags.get("TITLE"), tags.get("TITLE"), container_tags.get("ORIGINAL_FILENAME")],
+        "bluray_video": tags.get("SOURCE_ID") == "001011",
+        "video_encoder": tags.get("ENCODER", ""),
         "video_bitrate": int(video.get("bit_rate", 0) or 0) or None,
         "total_bitrate": int(fmt.get("bit_rate", 0) or 0) or None,
     }
@@ -338,6 +339,14 @@ def chinese_fallback(filename):
     return season, episode
 
 
+# Restrict region codes to release metadata, away from titles, audio languages and groups.
+REGION_PATTERN = re.compile(
+    r"(?i)(?:^|[ ._-])(?:19|20)\d{2}[ ._-]+[\[(]?"
+    r"(GER|DEU|USA|UK|GBR|FRA|ITA|ESP|JPN|KOR|HKG|TWN|CHN|AUS|CAN|NLD|RUS|THA|SGP)"
+    r"[\])]?[ ._-]+(?=\d{3,4}[pi]\b|blu-?ray\b|uhd\b|remux\b|web[- .]?dl\b)"
+)
+
+
 def parse_one(filename, rules, cfg):
     original_name = filename
     working, lock = apply_rules(filename, rules)
@@ -368,10 +377,12 @@ def parse_one(filename, rules, cfg):
         "season": season,
         "episode": episode,
         "year": g.get("year"),
+        "region": match[1].upper() if (match := REGION_PATTERN.search(original_name)) else "",
         "source": g.get("source") or "",
         "release_group": g.get("release_group") or "",
         "edition": g.get("edition") or "",
-        "release_type": "REMUX" if g.get("other") == "Remux" or "Remux" in (g.get("other") or []) else "",
+        "release_type": "REMUX" if ("Remux" in (g.get("other") or []) or
+                                    re.search(r"(?i)blu-?ray[ ._-]+remux\b", original_name)) else "",
         "lock": lock,
         "original_name": original_name,
     }
@@ -406,24 +417,176 @@ def fmt_resource_type(source):
     if not source:
         return ""
     key = str(source).lower()
-    if "ultra" in key and ("blu-ray" in key or "bluray" in key):
+    if ("ultra" in key or "uhd" in key) and ("blu-ray" in key or "bluray" in key):
         return "Ultra HD BluRay"
     if "blu-ray" in key or "bluray" in key:
         return "BluRay"
-    return {"web": "WEB-DL", "web-dl": "WEB-DL",
+    return {"webrip": "WEBRip", "bdrip": "BDRip", "web": "WEB-DL", "web-dl": "WEB-DL",
             "remux": "Remux", "hdtv": "HDTV"}.get(key, str(source).upper())
 
 
-LOSSLESS_AUDIO_KEYS = ("dts-hd ma", "dts-hd hra", "truehd", "flac", "pcm")
+AUDIO_POLICIES = ("最高音质优先", "默认音轨优先", "第一条音轨", "指定语言优先")
+LOSSLESS = {"TrueHD", "DTS-HD MA", "FLAC", "LPCM", "ALAC"}
+CHANNELS = {8: "7.1", 7: "6.1", 6: "5.1", 5: "5.0", 4: "4.0", 3: "2.1", 2: "2.0", 1: "1.0"}
+
+
+def _audio_track(raw, profile, count, layout, language, default, title, auxiliary=False):
+    count = int(count) if str(count).isdigit() else 0
+    channels = CHANNELS.get(count, "")
+    layout = layout or ""
+    if match := re.match(r"^(\d+\.\d+)", layout):
+        channels = match[1]
+    elif count and len(layout.split()) == count and "L" in layout.split():
+        lfe = int("LFE" in layout.upper().split())
+        channels = f"{count-lfe}.{lfe}"
+    commentary = re.search(r"commentary|audio description|导演评论|導演評論|解说音轨|口述影像|视障", title or "", re.I)
+    return dict(audio_codec_raw=(raw or "").lower(), audio_profile=profile, audio_channels=channels,
+                count=count, language=language or "und", default=bool(default), auxiliary=bool(auxiliary or commentary))
+
+
+def _mi_audio(track):
+    def field(name):
+        return getattr(track, name, None) or ""
+
+    profile = " ".join(filter(None, [field("format_profile"), field("commercial_name"),
+                                     field("format_commercial_if_any"), field("format_additionalfeatures")]))
+    return _audio_track(field("format"), profile, field("channel_s"), field("channel_layout"),
+                        field("language"), str(field("default")).lower() in ("yes", "1", "true"), field("title"))
+
+
+def _ff_audio(stream):
+    tags = stream.get("tags") or {}
+    flags = stream.get("disposition") or {}
+    return _audio_track(stream.get("codec_name"), stream.get("profile") or "", stream.get("channels"),
+                        stream.get("channel_layout"), tags.get("language"), flags.get("default"),
+                        tags.get("title"), flags.get("comment") or flags.get("visual_impaired"))
+
+
+def _audio_fields(tracks, engine):
+    fields = dict(audio_tracks=tracks, audio_engine=engine, audio_codec_raw="", audio_profile="", audio_channels="")
+    if tracks:
+        _select_audio(fields, AUDIO_POLICIES[0], "")
+    return fields
+
+
+def _language(code):
+    code = code.lower().strip().split("-")[0]
+    if code == "cmn":
+        return "zho"
+    try:
+        lang = Language.fromalpha2(code) if len(code) == 2 else Language.fromalpha3b(code)
+        return lang.alpha3
+    except LanguageReverseError:
+        return code
+
+
+
+def _select_audio(fields, policy, language):
+    tracks = fields["audio_tracks"]
+
+    def priority(track):
+        codec, atmos = _codec(track["audio_codec_raw"], track["audio_profile"])
+        preferred = ((policy == "默认音轨优先" and track["default"]) or
+                     (policy == "指定语言优先" and _language(language) == _language(track["language"])))
+        return (not track["auxiliary"], preferred, codec in LOSSLESS, atmos or codec == "DTS-X",
+                track["count"], codec in {"DDP", "DTS-HD HRA"}, track["default"])
+
+    chosen = tracks[0] if policy == "第一条音轨" else max(tracks, key=priority)
+    fields["audio_index"] = tracks.index(chosen)
+    for key in ("audio_codec_raw", "audio_profile", "audio_channels"):
+        fields[key] = chosen[key]
+
+
+def audio_details(fields):
+    for index, track in enumerate(fields.get("audio_tracks", [])):
+        raw, profile = track["audio_codec_raw"], track["audio_profile"]
+        result = fmt_audio_codec(raw, profile, track["audio_channels"])
+        flags = (" 默认" if track["default"] else "") + (" 辅助" if track["auxiliary"] else "")
+        if index == fields["audio_index"]:
+            flags += " 已选"
+        yield f'{fields["audio_engine"]} 音轨 #{index+1} [{track["language"]}{flags}] {raw} {profile} → {result}'
+
+
+SOURCE_CHOICES = ("BluRay", "BluRay REMUX", "Ultra HD BluRay", "Ultra HD BluRay REMUX",
+                  "WEB-DL", "WEBRip", "BDRip", "UHD", "HDTV")
+
+
+def source_label(text):
+    tokens = re.sub(r"[\W_]+", " ", text or "").upper().strip()
+    for pattern, label in ((r"WEB ?RIP", "WEBRip"), (r"WEB ?DL", "WEB-DL"),
+                           (r"B[DR] ?RIP", "BDRip"), (r"HDTV", "HDTV")):
+        if re.search(rf"\b{pattern}\b", tokens):
+            return label
+    uhd = re.search(r"\b(?:UHD|ULTRA HD)\b", tokens)
+    remux = re.search(r"\b(?:BD ?)?REMUX\b", tokens)
+    if remux or re.search(r"\bBLU ?RAY\b", tokens):
+        return ("Ultra HD BluRay" if uhd else "BluRay") + (" REMUX" if remux else "")
+    return "UHD" if uhd else ""
+
+
+def resolve_source(parsed, probed, path):
+    if override := parsed.get("source_override"):
+        return override, "手动指定"
+    file = Path(path)
+    label = source_label(file.stem) or fmt_resource_type(parsed.get("filename_source", parsed.get("source")))
+    basis = "文件名"
+    if not label:
+        for title in probed.get("source_titles", []):
+            if label := source_label(title):
+                basis = "文件内嵌标题"
+                break
+    if not label:
+        folder = file.parent
+        if re.fullmatch(r"Season\s*\d+|第\d+季", folder.name, re.I):
+            folder = folder.parent
+        label = source_label(folder.name)
+        basis = "上级目录"
+    if probed.get("bluray_video"):
+        ultra = probed.get("resolution") == "2160p" or label.startswith("Ultra HD")
+        disc = "Ultra HD BluRay" if ultra else "BluRay"
+        if label == "BDRip":
+            return label, f"{basis}标注 BDRip，视频轨来自蓝光"
+        remux = label.endswith(" REMUX") or infer_blu_ray(probed, parsed) == "REMUX"
+        reason = "视频轨含蓝光原盘来源标记"
+        if label and "BluRay" not in label:
+            reason += f"，覆盖{basis}的 {label}"
+        return disc + (" REMUX" if remux else ""), reason
+    if label in ("BluRay", "Ultra HD BluRay"):
+        if infer_blu_ray(probed, parsed) == "REMUX":
+            return label + " REMUX", f"{basis}标注蓝光，结合音轨和码率推断 REMUX"
+    if label:
+        return label, basis
+    if parsed.get("release_type") == "REMUX":
+        return "BluRay REMUX", "文件名含 REMUX"
+    if probed.get("width") == 3840:
+        return "", "画面为 UHD 分辨率，缺少蓝光或网络发行标记，可右键指定片源"
+    if infer_blu_ray(probed) == "REMUX":
+        return "", "高码率和音轨规格符合蓝光特征，缺少原盘标记，可右键确认片源"
+    return "", "缺少片源标记，无法仅凭编码或分辨率确定来源，可右键编辑"
+
+
+def apply_source(parsed, probed, path):
+    parsed.setdefault("filename_source", parsed.get("source", ""))
+    parsed.setdefault("filename_release", parsed.get("release_type", ""))
+    original = dict(parsed, release_type=parsed["filename_release"])
+    label, reason = resolve_source(original, probed, path)
+    source = label.removesuffix(" REMUX")
+    parsed["source"] = parsed["filename_source"] if fmt_resource_type(parsed["filename_source"]) == source else source
+    parsed["release_type"] = "REMUX" if label.endswith(" REMUX") else ""
+    parsed["source_reason"] = reason
 
 
 def infer_blu_ray(probed, parsed=None):
-    audio = (probed.get("audio_codec_raw") or "").lower()
-    profile = (probed.get("audio_profile") or "").lower()
+    if (parsed or {}).get("release_type") == "REMUX":
+        return "REMUX"
+    if probed.get("bluray_video"):
+        encoder = probed.get("video_encoder") or ""
+        if re.search(r"x26[45]|lavc|nvenc|handbrake|quick ?sync|qsv", encoder, re.I):
+            return "BluRay"
+        return "REMUX"
+    codec, _ = _codec(probed.get("audio_codec_raw"), probed.get("audio_profile"))
     bitrate = probed.get("video_bitrate") or probed.get("total_bitrate") or 0
-    is_lossless = (any(k in audio or k in profile for k in LOSSLESS_AUDIO_KEYS)
-                   or (audio == "dts" and ("ma" in profile or "hra" in profile or "high resolution" in profile)))
-    if not is_lossless:
+    if codec not in LOSSLESS and codec not in {"DTS-X", "DTS-HD HRA"}:
         return ""
     res = probed.get("resolution")
     threshold = {"2160p": 40_000_000, "1080p": 20_000_000}.get(res, 12_000_000)
@@ -445,23 +608,32 @@ def fmt_bit_depth(pix_fmt, bits):
     return "8-bit"
 
 
+def _codec(raw, profile):
+    raw = (raw or "").strip().lower()
+    info = f"{raw} {profile or ''}".upper()
+    if raw.startswith("dts"):
+        if re.search(r"DTS[ :-]X\b|XLL X\b", info):
+            return "DTS-X", False
+        if re.search(r"\b(MA|MASTER AUDIO|XLL)\b", info):
+            return "DTS-HD MA", False
+        if re.search(r"\b(HRA|HIGH RESOLUTION|XBR)\b", info):
+            return "DTS-HD HRA", False
+    if raw.startswith("mlp fba") or "TRUEHD" in info:
+        tag = "TrueHD"
+    elif raw.startswith("pcm") or raw == "lpcm":
+        tag = "LPCM"
+    else:
+        tag = {"ac-3": "AC3", "dd": "AC3", "dolby digital": "AC3", "eac3": "DDP",
+               "e-ac-3": "DDP", "e-ac3": "DDP", "eac-3": "DDP", "dd+": "DDP",
+               "dolby digital plus": "DDP", "opus": "Opus"}.get(raw, raw.upper())
+    return tag, tag in {"TrueHD", "DDP"} and bool(re.search(r"\b(ATMOS|JOC)\b", info))
+
+
 def fmt_audio_codec(raw, profile, channels):
-    if not raw:
+    tag, atmos = _codec(raw, profile)
+    if not tag:
         return ""
-    raw = raw.strip().lower()
-    # ffprobe and MediaInfo use different names for the same Dolby formats.
-    raw = {"ac-3": "ac3", "dd": "ac3", "dolby digital": "ac3",
-           "e-ac-3": "eac3", "e-ac3": "eac3", "eac-3": "eac3",
-           "ddp": "eac3", "dd+": "eac3", "dolby digital plus": "eac3"}.get(raw, raw)
-    tag = {"aac": "AAC", "ac3": "AC3", "eac3": "DDP", "dts": "DTS",
-           "truehd": "TrueHD", "flac": "FLAC", "opus": "Opus", "mp3": "MP3"}.get(raw, raw.upper())
-    if raw == "dts":
-        p = (profile or "").upper()
-        if "MA" in p:
-            tag = "DTS-HD MA"
-        elif "HRA" in p or "HIGH RESOLUTION" in p:
-            tag = "DTS-HD HRA"
-    return f"{tag} {channels}" if channels else tag
+    return " ".join(filter(None, [tag, channels, "Atmos" if atmos else ""]))
 
 
 def build_fields(parsed, probed, title_cn, tmdbid=None, file_ext=".mkv", original_name=""):
@@ -472,6 +644,7 @@ def build_fields(parsed, probed, title_cn, tmdbid=None, file_ext=".mkv", origina
         "videoFormat": probed.get("resolution", ""),
         "resourceType": fmt_resource_type(parsed.get("source")),
         "effect": fmt_effect(probed.get("hdr")),
+        "region": parsed.get("region") or "",
         "production_country": parsed.get("production_country") or "",
         "release_type": parsed.get("release_type") or ("REMUX" if str(parsed.get("source")).lower() == "remux" else ""),
         "edition": " ".join(map(str, parsed['edition'])) if isinstance(parsed.get('edition'), list) else parsed.get('edition') or "",
@@ -505,7 +678,7 @@ TEMPLATE_ALIASES = {
 }
 TEMPLATE_FIELDS = set(TEMPLATE_ALIASES) | set(TEMPLATE_ALIASES.values()) | {
     'title', 'season_episode', 'bit_depth', 'fps', 'tmdbid', 'year_tag', 'tmdb_tag',
-    'production_country', 'release_type', 'edition', 'dolby_vision', 'dynamic_range',
+    'region', 'production_country', 'release_type', 'edition', 'dolby_vision', 'dynamic_range',
 }
 
 
@@ -557,7 +730,7 @@ SYMEDIA_115 = {
 SYMEDIA_MOVIE_TAGS = ('production_country', 'release_type', 'edition', 'dolby_vision', 'dynamic_range')
 DEFAULT_SEASON_TEMPLATE = 'Season {season:02d}'
 FOLDER_FIELDS = TEMPLATE_FIELDS - {'ext', 'fileExt'}
-SHARED_TAGS = ('title', 'Title_CN', 'Title_EN', 'Year', 'Season', 'Episode', 'season_episode',
+SHARED_TAGS = ('title', 'Title_CN', 'Title_EN', 'Year', 'region', 'Season', 'Episode', 'season_episode',
                'Resolution', 'Source', 'Video_Codec', 'HDR', 'bit_depth', 'fps', 'release_type',
                'Audio_Codec', 'Audio', 'Channels', 'Group', 'tmdbid', 'year_tag', 'tmdb_tag')
 
@@ -681,9 +854,11 @@ def prepare_archive_directory(source, destination, created_dirs):
         current = current / name
         if current.is_symlink() or getattr(current, 'is_junction', lambda: False)():
             raise OSError(f'目标文件夹是链接或目录联接：{current}')
+        if current.is_dir():
+            continue
         try:
             current.mkdir()
-        except FileExistsError:
+        except (FileExistsError, PermissionError):
             if not current.is_dir() or current.is_symlink() or current.is_junction():
                 raise
         else:
@@ -835,6 +1010,40 @@ def use_archive_id(video, parsed):
         parsed['archive_tmdbid'] = tmdbid
 
 
+def _use_existing_show(video, parsed, cache):
+    """Loose episodes beside an already archived show can reuse its identity."""
+    title = str(parsed.get("title") or "").strip()
+    season = parsed.get("season")
+    if (not title or title.casefold() != video.parent.name.casefold()
+            or not isinstance(season, int) or parsed.get("episode") is None
+            or parsed.get("lock") or parsed.get("archive_tmdbid")):
+        return
+    year = parsed.get("year")
+    key = (video.parent, season, year)
+    if key not in cache:
+        pattern = re.compile(re.escape(title) + r" \((\d{4})\) \{tmdb-([1-9]\d*)\}", re.I)
+        candidates = []
+        cache[key] = None
+        try:
+            for child in video.parent.iterdir():
+                match = pattern.fullmatch(child.name)
+                if not match or (year and str(year) != match[1]):
+                    continue
+                if child.is_dir() and not child.is_symlink() and not child.is_junction():
+                    candidates.append((child, int(match[1]), int(match[2])))
+            if len(candidates) == 1:
+                folder, archive_year, archive_id = candidates[0]
+                seasons = [p for p in folder.iterdir() if re.fullmatch(r"Season\s*0*" + str(season), p.name, re.I)
+                           and p.is_dir() and not p.is_symlink() and not p.is_junction()]
+                if len(seasons) == 1:
+                    cache[key] = (seasons[0], archive_year, archive_id)
+        except OSError:
+            return
+    if existing := cache[key]:
+        folder, archive_year, archive_id = existing
+        parsed.update(archive_tmdbid=archive_id, year=archive_year, existing_season=str(folder))
+
+
 def resolve_title_cn(token, parsed):
     lock = parsed.get("lock") or {"tmdbid": parsed.get("archive_tmdbid")}
     if lock.get("tmdbid"):
@@ -878,23 +1087,53 @@ def _mediainfo_cli_tracks(path, executable):
                                 bits_per_raw_sample=row.get("BitDepth"),
                                 color_space=row.get("ColorSpace"), bit_rate=row.get("BitRate"),
                                 overall_bit_rate=row.get("OverallBitRate"),
+                                movie_name=row.get("Movie"), original_file_name=row.get("OriginalFileName"),
+                                original_source_medium=row.get("OriginalSourceMedium"),
+                                writing_library=row.get("Encoded_Library"),
+                                commercial_name=row.get("Format_Commercial_IfAny") or row.get("CommercialName"),
+                                format_additionalfeatures=row.get("Format_AdditionalFeatures"),
+                                channel_layout=row.get("ChannelLayout"), language=row.get("Language"),
+                                default=row.get("Default"), title=row.get("Title"),
                                 format_profile=row.get("Format_Profile")) for row in tracks]
     except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise RuntimeError(f"MediaInfo 命令行调用失败：{exe}。请选择支持 --Output=JSON 的 CLI 版，或选 DLL。原因：{exc}") from exc
 
 
-def probe_mediainfo(path, mediainfo_path=None):
+def _quick_mkv_complete(info):
+    # Minimal parsing can miss DTS extensions, Atmos or HDR metadata.
+    if (not info["width"] or not info["height"] or not info["frame_rate"]
+            or not info["bits_per_raw_sample"] or info["video_codec_raw"] != "avc"
+            or not info["audio_tracks"]):
+        return False
+    for track in info["audio_tracks"]:
+        codec, atmos = _codec(track["audio_codec_raw"], track["audio_profile"])
+        if not track["audio_channels"] or codec in {"", "DTS"}:
+            return False
+        if codec in {"TrueHD", "DDP"} and not atmos:
+            return False
+    return True
+
+
+def probe_mediainfo(path, mediainfo_path=None, *, quick=False):
     if mediainfo_path and Path(mediainfo_path).suffix.lower() == ".exe":
         tracks = _mediainfo_cli_tracks(path, mediainfo_path)
     else:
         from pymediainfo import MediaInfo
+        if quick and Path(path).suffix.lower() == ".mkv":
+            try:
+                with open(path, "rb") as stream:
+                    info = _normalize_mediainfo(MediaInfo.parse(stream, library_file=mediainfo_path, parse_speed=0).tracks)
+                if _quick_mkv_complete(info):
+                    info["audio_engine"] = "MediaInfo 快读"
+                    return info
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
+                pass  # Retry through the standard path before falling back to ffprobe.
         tracks = MediaInfo.parse(path, library_file=mediainfo_path).tracks
     return _normalize_mediainfo(tracks)
 
 
 def _normalize_mediainfo(tracks):
     video = next((t for t in tracks if t.track_type == "Video"), None)
-    audio = next((t for t in tracks if t.track_type == "Audio"), None)
     general = next((t for t in tracks if t.track_type == "General"), None)
     if video is None:
         raise RuntimeError("no video stream (MediaInfo)")
@@ -910,8 +1149,6 @@ def _normalize_mediainfo(tracks):
         hdr = "HLG"
     else:
         hdr = "SDR"
-    a_codec = (getattr(audio, "format", "") or "") if audio else ""
-    channels = int(getattr(audio, "channel_s", 0) or 0) if audio else 0
     bits = getattr(video, "bit_depth", None) or getattr(video, "bits_per_raw_sample", None)
     return {
         "resolution": "2160p" if width >= 3000 else "1080p" if width >= 1400 else "720p" if width >= 900 else "480p" if width >= 640 else f"{width}p",
@@ -920,29 +1157,50 @@ def _normalize_mediainfo(tracks):
         "hdr": hdr,
         "video_codec_raw": (video.format or "").lower(),
         "frame_rate": float(video.frame_rate) if getattr(video, "frame_rate", None) else None,
-        "audio_codec_raw": a_codec.lower(),
-        "audio_profile": getattr(audio, "format_profile", "") if audio else "",
-        "audio_channels": {8: "7.1", 7: "6.1", 6: "5.1", 5: "5.0", 4: "4.0", 3: "2.1", 2: "2.0", 1: "1.0"}.get(channels, ""),
+        **_audio_fields([_mi_audio(t) for t in tracks if t.track_type == "Audio"], "MediaInfo"),
         "pix_fmt": getattr(video, "color_space", "") or "",
         "bits_per_raw_sample": bits,
+        "source_titles": [getattr(general, "movie_name", None), getattr(general, "title", None),
+                          getattr(video, "title", None), getattr(general, "original_file_name", None)],
+        "bluray_video": str(getattr(video, "original_source_medium", "")).lower() in {"blu-ray", "ultra hd blu-ray"},
+        "video_encoder": getattr(video, "writing_library", "") or getattr(video, "encoded_library", ""),
         "video_bitrate": int(video.bit_rate or 0) or None,
         "total_bitrate": int(general.overall_bit_rate or 0) if general else None,
     }
 
 
-def probe_any(path, engine="ffprobe", mediainfo_path=None, ffprobe_path=None):
+def probe_any(path, engine="ffprobe", mediainfo_path=None, ffprobe_path=None, *, quick=False):
     if engine == "mediainfo":
         if mediainfo_path:
-            return probe_mediainfo(path, mediainfo_path)
+            return probe_mediainfo(path, mediainfo_path, quick=quick)
         try:
-            return probe_mediainfo(path)
+            return probe_mediainfo(path, quick=quick)
         except Exception:
             pass
     return probe(path, ffprobe_path)
 
 
-def iter_videos(root):
+@lru_cache(maxsize=512)
+def _cached_probe(path, engine, mediainfo_path, ffprobe_path, quick, signature):
+    return probe_any(path, engine, mediainfo_path, ffprobe_path, quick=quick)
+
+
+def _preview_probe(video, engine, mediainfo_path, ffprobe_path, quick):
+    try:
+        stat = video.stat()
+    except OSError:
+        return probe_any(str(video), engine, mediainfo_path, ffprobe_path, quick=quick)
+    signature = (stat.st_size, stat.st_mtime_ns, stat.st_ino, stat.st_dev)
+    # Selection changes only the top-level fields. Keep cached tracks policy-independent.
+    return _cached_probe(str(video.absolute()), engine, mediainfo_path, ffprobe_path, quick, signature).copy()
+
+
+def iter_videos(root, subtitle_dirs=None, canceled=None):
     for dirpath, _, files in os.walk(root):
+        if canceled and canceled():
+            return
+        if subtitle_dirs is not None:
+            subtitle_dirs[Path(dirpath)] = [Path(dirpath) / f for f in files if Path(f).suffix.lower() in SUB_EXTS]
         for f in files:
             p = Path(dirpath) / f
             if p.suffix.lower() in VIDEO_EXTS:
@@ -955,10 +1213,12 @@ def find_subtitles(video: Path):
 
 
 def plan_renames(root, rules_path=None, options_path=None, token=None, title_overrides=None,
-                 engine="ffprobe", mediainfo_path=None, ffprobe_path=None, *, files=None, progress=None, canceled=None):
+                 engine="ffprobe", mediainfo_path=None, ffprobe_path=None, *, files=None, progress=None, canceled=None,
+                 audio_policy="最高音质优先", audio_language="", quick=False, cache_probes=False):
     rules, cfg = load_recognition(rules_path, options_path)
     plan, matches, subtitle_dirs = [], {}, {}
-    videos = [Path(p) for p in files] if files is not None else sorted(iter_videos(root))
+    existing_shows = {}
+    videos = [Path(p) for p in files] if files is not None else sorted(iter_videos(root, subtitle_dirs, canceled))
     for index, video in enumerate(videos):
         if canceled and canceled():
             break
@@ -973,7 +1233,13 @@ def plan_renames(root, rules_path=None, options_path=None, token=None, title_ove
                     label = video.parent.parent.name
                 bracket = re.match(r'^【([^】]+)】', label)
                 parsed['title'] = (bracket[1] if bracket else re.sub(r'\s*\{tmdb-\d+\}$', '', label)).strip()
-            probed = probe_any(str(video), engine, mediainfo_path, ffprobe_path)
+            _use_existing_show(video, parsed, existing_shows)
+            if cache_probes:
+                probed = _preview_probe(video, engine, mediainfo_path, ffprobe_path, quick)
+            else:
+                probed = probe_any(str(video), engine, mediainfo_path, ffprobe_path, quick=quick)
+            if probed.get("audio_tracks") and audio_policy != AUDIO_POLICIES[0]:
+                _select_audio(probed, audio_policy, audio_language)
             title_cn, title_en, tmdbid, status = "", "", None, "no_token"
             if token:
                 lock = parsed.get('lock') or {}
@@ -1006,13 +1272,15 @@ def plan_renames(root, rules_path=None, options_path=None, token=None, title_ove
                     status = "override"
                 else:
                     title_cn = parsed.get("title") or video.stem
+            apply_source(parsed, probed, video)
             fields = build_fields(parsed, probed, title_cn, tmdbid, video.suffix.lower(), video.name)
             new_name = render(FILE_TPL, fields)
             new_video = video.with_name(new_name)
             subs = []
             if video.parent not in subtitle_dirs:
-                subtitle_dirs[video.parent] = [s for s in video.parent.iterdir()
-                                               if s.suffix.lower() in SUB_EXTS and s.is_file()]
+                with os.scandir(video.parent) as entries:
+                    subtitle_dirs[video.parent] = [Path(entry.path) for entry in entries
+                                                   if Path(entry.name).suffix.lower() in SUB_EXTS and entry.is_file()]
             for s in subtitle_dirs[video.parent]:
                 if not s.name.startswith(video.stem + '.'):
                     continue
@@ -1060,13 +1328,23 @@ def read_history(log_path):
     return batches
 
 
+def _history_temp(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # A single exclusive create reports a denied directory without repeated name retries.
+    return (path.parent / f".rename-history-{uuid4().hex}.tmp").open("x", encoding="utf-8")
+
+
+def check_history_access(log_path):
+    with _history_temp(Path(log_path)) as probe:
+        temp = Path(probe.name)
+    temp.unlink()
+
+
 def _save_history(log_path, batches):
     path = Path(log_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     temp = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                         prefix=".rename-history-", suffix=".tmp", delete=False) as f:
+        with _history_temp(path) as f:
             temp = Path(f.name)
             json.dump({"version": 2, "batches": batches}, f, ensure_ascii=False, indent=2)
             f.flush()
@@ -1085,6 +1363,35 @@ def _report(level, message):
     print(f"[{level}] {redact_log(message)}")
 
 
+def _rename_file(old, new):
+    try:
+        old.rename(new)
+        return
+    except OSError as exc:
+        if (getattr(exc, "winerror", None) != 50 or old.parent == new.parent
+                or old.name == new.name or old.drive != new.drive or not old.is_file()):
+            raise
+    # Some cloud mounts reject a combined move + rename. Keep both steps on the mount.
+    staged = old.with_name(new.name)
+    if os.path.lexists(staged) or os.path.lexists(new):
+        raise FileExistsError(f"分步改名发生冲突：{staged} 或 {new}")
+    old.rename(staged)
+    try:
+        if os.path.lexists(new):
+            raise FileExistsError(new)
+        staged.rename(new)
+    except OSError as move_error:
+        if os.path.lexists(new) and not os.path.lexists(staged):
+            raise OSError(f"移动结果待核对：{new}；{move_error}") from move_error
+        try:
+            if os.path.lexists(old):
+                raise FileExistsError(old)
+            staged.rename(old)
+        except OSError as rollback_error:
+            raise OSError(f"移动失败：{move_error}；回退失败：{rollback_error}；请检查 {staged}") from rollback_error
+        raise
+
+
 def _change_path(old, new, kind, action, report, counts):
     label = f"{action} {kind}：{old} → {new}"
     try:
@@ -1097,7 +1404,10 @@ def _change_path(old, new, kind, action, report, counts):
             report("WARNING", f"{label}；跳过：{reason}")
             counts["skipped"] += 1
             return False
-        old.rename(new)
+        if kind == "目录":
+            old.rename(new)
+        else:
+            _rename_file(old, new)
     except PermissionError as exc:
         # Windows may refuse to rename a folder that another process has open (for example a File Explorer window).
         # Its children can still be moved: recreate the destination and move every child into it.

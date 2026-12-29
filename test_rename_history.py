@@ -53,7 +53,7 @@ class HistoryTests(unittest.TestCase):
         loaded = renamer.load_recognition(rules, options)
         self.assertEqual(loaded[1], {'expected_title': ['Slow Horses']})
         self.assertEqual(renamer.parse_one(name, *loaded)['lock']['tmdbid'], 95480)
-        with self.assertRaises(FileNotFoundError):
+        with self.assertRaisesRegex(RuntimeError, '找不到规则文件'):
             renamer.load_recognition(self.root / 'missing.txt')
 
     def test_old_default_path_migrates_but_custom_path_survives(self):
@@ -309,7 +309,7 @@ class HistoryTests(unittest.TestCase):
                 home.table.cellDoubleClicked.emit(0, column)
             edit.assert_not_called()
         expected = [('原文件名', 'old.mkv'), ('集数', 'S01E03'), ('来源', 'WEB-DL'),
-                    ('视频编码', 'HEVC'), ('音频', 'AAC 2.0'), ('新文件名', 'new.mkv'), ('改名进度', '待改名')]
+                    ('编码', 'HEVC'), ('音频', 'AAC 2.0'), ('新文件名', 'new.mkv'), ('状态', '待改名')]
         self.assertEqual(seen, [(title, '关闭', [(text, True)]) for title, text in expected])
         home.close()
         self.assertTrue((self.root / 'old.mkv').exists())
@@ -474,7 +474,7 @@ class HistoryTests(unittest.TestCase):
                               log_error=lambda exc: self.fail(str(exc)))
         home = HomeInterface(win)
         polling = Event()
-        def probe(*args):
+        def probe(*args, **kwargs):
             self.assertTrue(polling.wait(2))
             return {'video_codec_raw': 'hevc'}
         pick = {'title_cn': '喜羊羊与灰太狼之给快乐加油', 'original_title': 'Happy',
@@ -693,13 +693,17 @@ class HistoryTests(unittest.TestCase):
             notifications, logs = [], []
             win = SimpleNamespace(config=cfg, notify=lambda *args: notifications.append(args),
                                   _apply_theme=lambda: None, log=lambda *args: logs.append(args))
-            cfg.data.update(rules_path='my-rules.txt', options_path='my-options.yaml')
+            rules = self.root / 'my-rules.txt'
+            options = self.root / 'my-options.yaml'
+            rules.touch()
+            options.write_text('{}', encoding='utf-8')
+            cfg.data.update(rules_path=str(rules), options_path=str(options))
             settings = SettingsInterface(win)
             self.assertTrue(settings.advanced_panel.isHidden())
             settings.advanced_toggle.click()
             self.assertFalse(settings.advanced_panel.isHidden())
-            self.assertEqual(settings.rules_edit.text(), 'my-rules.txt')
-            self.assertEqual(settings.options_edit.text(), 'my-options.yaml')
+            self.assertEqual(settings.rules_edit.text(), str(rules))
+            self.assertEqual(settings.options_edit.text(), str(options))
             settings.advanced_toggle.click()
             self.assertTrue(settings.advanced_panel.isHidden())
             self.assertFalse(settings.proxy_host.isEnabled())
@@ -766,8 +770,8 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(Config().get('tv_file_template'), renamer.FILE_TPL)
             self.assertEqual(Config().get('ffprobe_path'), str(ff))
             self.assertEqual(Config().get('mediainfo_path'), str(mi))
-            self.assertEqual(Config().get('rules_path'), 'my-rules.txt')
-            self.assertEqual(Config().get('options_path'), 'my-options.yaml')
+            self.assertEqual(Config().get('rules_path'), str(rules))
+            self.assertEqual(Config().get('options_path'), str(options))
             self.assertEqual(len(logs), 1)
             self.assertIn('电影文件名模板', logs[0][0])
             self.assertIn('媒体分析引擎', logs[0][0])
@@ -797,7 +801,7 @@ class HistoryTests(unittest.TestCase):
         table.resize(420, 160)
         table.show()
         try:
-            for mode, expected in ((Theme.LIGHT, '#e8f5f2'), (Theme.DARK, '#24464a')):
+            for mode, expected in ((Theme.LIGHT, '#eff5ff'), (Theme.DARK, '#1b2338')):
                 with self.subTest(theme=mode):
                     setTheme(mode)
                     table.clearSelection()
@@ -881,9 +885,9 @@ class HistoryTests(unittest.TestCase):
             setTheme(Theme.LIGHT)
             page._toggle_detail(page.events.item(0))
             text = page.events.itemWidget(page.events.item(1)).findChild(QTextBrowser)
-            for mode, background, foreground in ((Theme.LIGHT, '#f5f8fb', '#203343'),
-                                                  (Theme.DARK, '#17232f', '#edf4fa'),
-                                                  (Theme.LIGHT, '#f5f8fb', '#203343')):
+            for mode, background, foreground in ((Theme.LIGHT, '#f4f6fa', '#111827'),
+                                                  (Theme.DARK, '#101218', '#f3f4f6'),
+                                                  (Theme.LIGHT, '#f4f6fa', '#111827')):
                 setTheme(mode)
                 app.processEvents()
                 self.assertEqual(page.events.count(), 2)
@@ -1010,6 +1014,172 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(directory, canonical / 'Season 2')
         self.assertEqual(repair, {})
 
+    def test_loose_episodes_reuse_existing_archive_without_mkdir(self):
+        from renamer_clone import HomeInterface
+        show = self.root / "示例剧集"
+        season = show / "示例剧集 (2017) {tmdb-123456}" / "Season 1"
+        season.mkdir(parents=True)
+        first = season / "示例剧集.2017.S01E01.mp4"
+        first.write_bytes(b"first")
+        files = [show / f"示例剧集.S01E{i:02d}.mp4" for i in range(2, 9)]
+        for file in files:
+            file.write_bytes(file.name.encode())
+        with patch.object(renamer, "probe_any", return_value={"video_codec_raw": "avc"}):
+            plan = renamer.plan_renames(show, files=files)
+        home = SimpleNamespace(win=SimpleNamespace(config={"season_template": "Season {season}"}),
+                               suffix_edit=SimpleNamespace(text=lambda: "GROUP"))
+        for item in plan:
+            HomeInterface._rerender_item(home, item)
+            self.assertEqual(Path(item["new"]).parent, season)
+            self.assertIn(".2017.", Path(item["new"]).name)
+        real_mkdir = Path.mkdir
+        def guarded_mkdir(path, *args, **kwargs):
+            if path.is_relative_to(show):
+                raise PermissionError("mount forbids mkdir")
+            return real_mkdir(path, *args, **kwargs)
+        with patch.object(Path, "mkdir", guarded_mkdir):
+            self.assertEqual(self.apply(plan)["changed"], 7)
+        self.assertEqual(renamer.undo(self.history, self.report)["changed"], 7)
+        self.assertEqual(first.read_bytes(), b"first")
+        for file in files:
+            self.assertEqual(file.read_bytes(), file.name.encode())
+        (show / "示例剧集 (2020) {tmdb-123}" / "Season 1").mkdir(parents=True)
+        parsed = renamer.parse_one(files[0].name, [], {})
+        renamer._use_existing_show(files[0], parsed, {})
+        self.assertNotIn("archive_tmdbid", parsed)
+
+    def test_source_evidence_and_manual_override(self):
+        path = self.root / "示例电影.2015.GER.1080p.WEB-DL.mkv"
+        parsed = renamer.parse_one(path.name, [], {})
+        video = {"bluray_video": True, "resolution": "1080p", "video_codec_raw": "avc"}
+        renamer.apply_source(parsed, video, path)
+        fields = renamer.build_fields(parsed, video, "示例电影")
+        self.assertIn(".GER.1080p.BluRay.REMUX.", renamer.render(renamer.FILE_TPL, fields))
+        parsed["source_override"] = "WEBRip"
+        renamer.apply_source(parsed, video, path)
+        self.assertEqual((parsed["source"], parsed["release_type"]), ("WEBRip", ""))
+        parsed.pop("source_override")
+        renamer.apply_source(parsed, video, path)
+        self.assertEqual(parsed["release_type"], "REMUX")
+        video["resolution"] = "2160p"
+        self.assertEqual(renamer.resolve_source({}, video, "video.mkv")[0], "Ultra HD BluRay REMUX")
+        self.assertFalse(renamer.resolve_source({}, {"width": 3840}, "video.mkv")[0])
+        self.assertFalse(renamer.resolve_source({}, {"video_encoder": "x264"}, "S01E02.mp4")[0])
+        for tag in ("BluRay", "WEB-DL", "WEBRip", "BDRip", "UHD", "Ultra HD BluRay"):
+            with self.subTest(tag=tag):
+                self.assertEqual(renamer.resolve_source({}, {"source_titles": ["Film." + tag]}, "video.mkv")[0], tag)
+                self.assertEqual(renamer.resolve_source({}, {}, Path(tag) / "Season 1" / "S01E02.mp4")[0], tag)
+
+    def test_cloud_combined_rename_fallback_and_undo(self):
+        plan = self.plan("source", "changed", subs=True)
+        plan[0]["wrap_folder"] = True
+        for row in [plan[0], *plan[0]["subs"]]:
+            row["new"] = str(self.root / "Season 1" / Path(row["new"]).name)
+        rename = Path.rename
+        def mount_move(path, target):
+            if path.parent != target.parent and path.name != target.name:
+                err = OSError("combined operation unsupported")
+                err.winerror = 50
+                raise err
+            return rename(path, target)
+        with patch.object(Path, "rename", mount_move):
+            self.assertEqual(self.apply(plan)["changed"], 2)
+            self.assertEqual(renamer.undo(self.history, self.report)["changed"], 2)
+        self.assertEqual((self.root / "source.mkv").read_bytes(), b"payload")
+        self.assertTrue((self.root / "source.zh.ass").exists())
+
+    def test_cloud_rename_rolls_back_and_preserves_conflict(self):
+        plan = self.plan("a", "b")
+        plan[0].update(wrap_folder=True, new=str(self.root / "Season 1" / "b.mkv"))
+        rename = Path.rename
+        def no_move(path, target):
+            if path.parent != target.parent:
+                err = OSError("move denied")
+                err.winerror = 50
+                raise err
+            return rename(path, target)
+        with patch.object(Path, "rename", no_move):
+            self.assertEqual(self.apply(plan)["failed"], 1)
+            self.assertFalse((self.root / "b.mkv").exists())
+            (self.root / "b.mkv").write_bytes(b"keep")
+            self.assertEqual(self.apply(plan)["failed"], 1)
+        self.assertEqual((self.root / "a.mkv").read_bytes(), b"payload")
+        self.assertEqual((self.root / "b.mkv").read_bytes(), b"keep")
+
+    def test_region_in_release_position_and_template_upgrade(self):
+        from renamer_clone import Config
+        path = self.root / "settings.json"
+        previous = renamer.FILE_TPL.replace(".{region}", "")
+        path.write_text(json.dumps(dict(movie_file_template=previous, release_template_migrated=True)))
+        with patch.object(Config, "PATH", path):
+            template = Config().get("movie_file_template")
+        for name, expected in [("示例电影.2015.GER.1080p.BluRay.Remux.mkv", "GER"),
+                               ("示例电影.2015.GER.1080p.WEB-DL.mkv", "GER"),
+                               ("示例电影.2015.1080p.BluRay.DTS-GER.mkv", "")]:
+            parsed = renamer.parse_one(name, *renamer.load_recognition())
+            self.assertEqual(parsed["region"], expected)
+            fields = renamer.build_fields(parsed, dict(video_codec_raw="avc", resolution="1080p"), "示例电影")
+            result = renamer.render_filename(template, fields, ".mkv")
+            self.assertEqual(result.count(".GER."), int(bool(expected)))
+            self.assertNotIn("..", result)
+
+    def test_preview_cache_invalidates_on_change_and_keeps_track_choices_separate(self):
+        video = self.root / "sample.mkv"
+        video.write_bytes(b"1")
+        info = renamer._audio_fields([renamer._ff_audio(dict(codec_name=c, channels=2))
+                                      for c in ("aac", "flac")], "ffprobe")
+        info.update(video_codec_raw="avc")
+        def preview(policy):
+            return renamer.plan_renames(self.root, cache_probes=True, audio_policy=policy)[0]["probed"]
+        with patch.object(renamer, "probe_any", return_value=info) as probe:
+            self.assertEqual(preview("第一条音轨")["audio_codec_raw"], "aac")
+            self.assertEqual(preview("最高音质优先")["audio_codec_raw"], "flac")
+            self.assertEqual(probe.call_count, 1)
+            video.write_bytes(b"12")
+            preview("最高音质优先")
+            self.assertEqual(probe.call_count, 2)
+
+    def test_quick_mkv_retries_ambiguous_dts(self):
+        video = self.root / "sample.mkv"
+        video.touch()
+        v = SimpleNamespace(track_type="Video", width=1920, height=1080, frame_rate=24,
+                            format="AVC", bit_depth=8, bit_rate=12000000)
+        def tracks(profile):
+            audio = SimpleNamespace(track_type="Audio", format="DTS", channel_s=6, commercial_name=profile)
+            return SimpleNamespace(tracks=[v, audio])
+        with patch("pymediainfo.MediaInfo.parse", side_effect=[tracks("DTS"), tracks("DTS-HD Master Audio")]) as parse:
+            data = renamer.probe_any(str(video), "mediainfo", "test.dll", quick=True)
+            self.assertEqual(parse.call_count, 2)
+            self.assertEqual(renamer.build_fields({}, data, "")["audioCodec"], "DTS-HD MA 5.1")
+
+    def test_legacy_template_keeps_remux_in_preview(self):
+        from renamer_clone import Config, HomeInterface
+        legacy = renamer.FILE_TPL.replace(".{release_type}", "").replace(".{region}", "")
+        path = self.root / "legacy.json"
+        custom = "{title}{fileExt}"
+        path.write_text(json.dumps(dict(template=legacy, movie_file_template=legacy,
+                                        tv_file_template=custom)), encoding="utf8")
+        with patch.object(Config, "PATH", path):
+            cfg = Config()
+            self.assertEqual(cfg.get("tv_file_template"), custom)
+            self.assertEqual(cfg.get("template"), renamer.FILE_TPL)
+            for name in ("示例电影.2015.1080p.BluRay.mkv", "示例影片.2003.1080p.Bluray.Remux.SDR.mkv"):
+                parsed = renamer.parse_one(name, *renamer.load_recognition())
+                probed = dict(resolution="1080p", video_bitrate=12653374, bluray_video=True, video_codec_raw="h264",
+                              audio_codec_raw="dts", audio_profile="XLL")
+                if "Remux" in name:
+                    probed["video_encoder"] = "x264"
+                item = dict(old=str(self.root / name), parsed=parsed, probed=probed, title_cn=parsed["title"])
+                home = SimpleNamespace(plan=[item], win=SimpleNamespace(config=cfg),
+                                       suffix_edit=SimpleNamespace(text=lambda: "GROUP"))
+                home._rerender_item = lambda it: HomeInterface._rerender_item(home, it)
+                home._rerender_item(item)
+                HomeInterface._apply_blu_ray_inference(home)
+                self.assertEqual(Path(item["new"]).name.count(".BluRay.REMUX."), 1)
+            self.assertEqual(renamer.infer_blu_ray(probed), "BluRay")
+            cfg.set("movie_file_template", legacy)
+            self.assertEqual(Config().get("movie_file_template"), legacy)
+
     def test_bluray_release_type_and_probe_remux_inference(self):
         from renamer_clone import HomeInterface
         self.assertEqual(renamer.fmt_resource_type('Ultra HD Blu-ray'), 'Ultra HD BluRay')
@@ -1023,6 +1193,37 @@ class HistoryTests(unittest.TestCase):
         HomeInterface._apply_blu_ray_inference(home)
         self.assertEqual(item['parsed']['release_type'], 'REMUX')
         self.assertEqual(item['parsed']['source'], 'Blu-ray')
+
+class AudioTests(unittest.TestCase):
+    def test_formats(self):
+        for raw, profile, expected in [
+            ("DTS", "XLL", "DTS-HD MA 5.1"), ("DTS", "XBR", "DTS-HD HRA 5.1"),
+            ("DTS", "DTS-HD Master Audio", "DTS-HD MA 5.1"), ("DTS", "", "DTS 5.1"),
+            ("DTS", "DTS-HD MA + DTS:X", "DTS-X 5.1"), ("MLP FBA", "", "TrueHD 5.1"),
+            ("MLP FBA", "Dolby TrueHD with Dolby Atmos", "TrueHD 5.1 Atmos"),
+            ("E-AC-3", "JOC", "DDP 5.1 Atmos"), ("pcm_s24le", "", "LPCM 5.1")
+        ]:
+            with self.subTest(raw=raw, profile=profile):
+                self.assertEqual(renamer.fmt_audio_codec(raw, profile, "5.1"), expected)
+
+    def test_mediainfo_tracks(self):
+        tracks = [SimpleNamespace(track_type="Video", width=1920, height=1080, format="AVC",
+                                  bit_rate=30000000, frame_rate=24)]
+        for codec, commercial, language, default, title in [
+            ("MLP FBA", "Dolby TrueHD", "en", "No", "Commentary"),
+            ("AC-3", "", "zh", "Yes", ""),
+            ("DTS", "DTS-HD Master Audio", "en", "No", "")
+        ]:
+            tracks.append(SimpleNamespace(track_type="Audio", format=codec, commercial_name=commercial,
+                                          language=language, default=default, title=title, channel_s=6))
+        data = renamer._normalize_mediainfo(tracks)
+        self.assertEqual(renamer.build_fields({}, data, "")["audioCodec"], "DTS-HD MA 5.1")
+        self.assertEqual(renamer.infer_blu_ray(data), "REMUX")
+        self.assertIn("已选", list(renamer.audio_details(data))[2])
+        for policy, index in zip(renamer.AUDIO_POLICIES, [2, 1, 0, 1]):
+            renamer._select_audio(data, policy, "chi")
+            self.assertEqual(data["audio_index"], index)
+
 
 if __name__ == '__main__':
     unittest.main()
