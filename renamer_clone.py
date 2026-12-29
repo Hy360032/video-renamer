@@ -812,7 +812,7 @@ class MainWindow(FluentWindow):
         self._apply_theme()
         self._updateBackgroundColor()
         qconfig.themeChangedFinished.connect(self._updateBackgroundColor)
-        self.check_history_access()
+        self.setWindowTitle(f"{APP_NAME} - 影视重命名助手")
         self.resize(1240, 800)
         self.setMinimumSize(880, 630)
         self._init_navigation()
@@ -823,13 +823,8 @@ class MainWindow(FluentWindow):
         try:
             renamer.check_history_access(self.config.get("log_path"))
         except OSError as exc:
-            state = "历史目录不可写"
-            reason = f"无法保存撤销记录，文件操作已暂停。\n{folder}\n{exc}\n运行位置：{location}"
-        else:
-            state = "历史目录可写"
-            reason = ""
-        self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} · {state} · {location}")
-        return reason
+            return f"无法保存撤销记录，文件操作已暂停。\n{folder}\n{exc}\n运行位置：{location}"
+        return ""
 
     def _apply_theme(self):
         theme = self.config.get("theme")
